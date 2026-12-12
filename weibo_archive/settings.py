@@ -12,6 +12,7 @@ from typing import Any
 from . import paths
 from .export_options import CustomFilterOptions, DateFormat, ExportLayout, ExportOptions
 from .models import RangeMode, VisibilityState
+from .targets import saved_recent_count
 
 SCHEMA_VERSION = 1
 _ALLOWED_RANGE_MODES = frozenset(
@@ -160,23 +161,13 @@ def load_ui_settings(path: Path | None = None) -> UiPreferences:
     if not isinstance(range_mode, str) or range_mode not in _ALLOWED_RANGE_MODES:
         range_mode = default.range_mode
 
-    recent_raw = raw.get("recent_count")
-    if (
-        isinstance(recent_raw, str)
-        and recent_raw.strip().isdigit()
-        and int(recent_raw.strip()) > 0
-    ):
-        recent_count = recent_raw.strip()
-    else:
-        recent_count = default.recent_count
-
     since_parsed = _optional_iso_date(raw.get("since_date"))
     since_date = since_parsed.isoformat() if since_parsed is not None else default.since_date
 
     return UiPreferences(
         output_dir=_valid_output_dir(raw.get("output_dir")),
         range_mode=range_mode,
-        recent_count=recent_count,
+        recent_count=saved_recent_count(raw.get("recent_count")),
         since_date=since_date,
         full_output=_optional_bool(raw.get("full_output"), default.full_output),
         ai_output=_optional_bool(raw.get("ai_output"), default.ai_output),

@@ -12,7 +12,7 @@ Early pre-release iterations of this project experimented with launching externa
 - No runtime `pip install` or environment mutation occurs.
 - No code from `dataabc/weibo-crawler` is included in this repository or its release bundles.
 
-All Weibo HTTPS requests, Passport QR authentication, timeline pagination, long-text hydration, normalized data modeling, Markdown rendering, and independent CDN image backup are implemented directly inside `weibo_archive/`.
+All Weibo HTTPS requests, Passport QR authentication, timeline pagination, long-text hydration, normalized data modeling, Markdown rendering, offline Schema-5 cache loading/merging, JSON/HTML exporting, and independent CDN image backup are implemented directly inside `weibo_archive/`.
 
 ## Bundled Third-Party Components
 

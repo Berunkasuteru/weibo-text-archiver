@@ -157,7 +157,7 @@ def safe_count(value, *, unknown: str = "未知") -> str:
 
 
 def engagement_line(item: dict) -> str:
-    """Render compact engagement counts: 转 12 · 评 34 · 赞 56."""
+    """Render compact Chinese repost, comment, and like counts."""
     reposts = safe_count(item.get("reposts_count"))
     comments = safe_count(item.get("comments_count"))
     likes = safe_count(item.get("attitudes_count"))

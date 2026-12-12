@@ -31,6 +31,6 @@ if errorlevel 1 exit /b 1
 if errorlevel 1 exit /b 1
 
 echo.
-echo Windows preview build completed successfully.
+echo Windows release build completed successfully.
 echo Artifacts are in the release directory.
 exit /b 0

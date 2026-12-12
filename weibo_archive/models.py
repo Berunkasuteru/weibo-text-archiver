@@ -3,6 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from enum import Enum
+from functools import cached_property
 from typing import Optional
 
 
@@ -278,6 +279,6 @@ class Archive:
     report: FetchReport
     fetched_at: datetime = field(default_factory=lambda: datetime.now().astimezone())
 
-    @property
+    @cached_property
     def integrity(self) -> ArchiveIntegrity:
         return calculate_archive_integrity(self.posts)

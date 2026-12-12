@@ -20,7 +20,14 @@ from .models import FetchRange, RangeMode
 from .network import AuthenticationExpired, Cancelled
 from .paths import prepare_output_dir
 from .security import save_detailed_error
+from .targets import (
+    extract_uid,
+    is_obvious_single_post_url,
+    is_weibo_url_without_uid,
+    parse_fetch_range,
+)
 from .tasking import TaskState
+from .ui_common import ActivityIndicator, ScrollableBody, format_elapsed_time, launch_with_system
 
 
 SCOPE = "保存本次微博接口明确返回且可下载的图片；视频不在备份范围内。"
@@ -83,13 +90,6 @@ def failure_message(reason):
 
 
 def resolve_request(target, mode, recent, since, output):
-    # Reuse the published account guard and range validation, not text fetching.
-    from .app import (
-        extract_uid,
-        is_obvious_single_post_url,
-        is_weibo_url_without_uid,
-        parse_fetch_range,
-    )
     if is_obvious_single_post_url(target):
         raise ValueError("这里需要账号的数字 UID 或账号主页链接，不是单条微博链接。")
     uid = extract_uid(target)
@@ -129,7 +129,6 @@ def open_image_window(app):
     window = getattr(app, "_image_window", None)
     if window is not None and window.winfo_exists():
         if not window.controller.active and not window.target_var.get().strip():
-            from .app import extract_uid, is_obvious_single_post_url
             target = app.uid_var.get()
             uid = "" if is_obvious_single_post_url(target) else extract_uid(target)
             if valid_identity(uid):
@@ -338,7 +337,6 @@ def result_presentation(outcome):
 class ImageBackupWindow(tk.Toplevel):
     def __init__(self, app):
         super().__init__(app)
-        from .app import ActivityIndicator, extract_uid, is_obvious_single_post_url
         self.app = app
         self.withdraw()
         self.title("微博图片备份")
@@ -363,9 +361,14 @@ class ImageBackupWindow(tk.Toplevel):
         self.elapsed_var = tk.StringVar(self, "")
         self.counts_var = tk.StringVar(self, progress_text(ImageProgress()))
         self.note_var = tk.StringVar(self, "微博返回的图片列表可能少于声明数量，缺口会在结果中报告。")
-        body = ttk.Frame(self, padding=18)
-        body.pack(fill="both", expand=True)
-        ttk.Label(body, text="微博图片备份", font=("Microsoft YaHei UI", 16, "bold")).pack(anchor="w")
+        outer = ttk.Frame(self, padding=18)
+        outer.pack(fill="both", expand=True)
+        actions = ttk.Frame(outer)
+        actions.pack(side="bottom", fill="x", pady=(14, 0))
+        self.form = ScrollableBody(outer)
+        self.form.pack(fill="both", expand=True)
+        body = self.form.content
+        ttk.Label(body, text="微博图片备份", style="DialogTitle.TLabel").pack(anchor="w")
         ttk.Label(body, text=SCOPE, style="Muted.TLabel", wraplength=590).pack(anchor="w", pady=(6, 14))
         ttk.Label(body, text="目标账号 · UID / 主页", style="Section.TLabel").pack(anchor="w")
         self.target_entry = ttk.Entry(body, textvariable=self.target_var)
@@ -375,24 +378,26 @@ class ImageBackupWindow(tk.Toplevel):
         ranges = ttk.Frame(body)
         ranges.pack(fill="x", pady=(5, 12))
         self.range_buttons = []
-        for row, (label, mode) in enumerate((("测试备份 20 条", RangeMode.TRIAL), ("最近", RangeMode.RECENT),
-                                            ("从", RangeMode.SINCE), ("全量备份", RangeMode.ALL))):
+        for row, column, label, mode in (
+            (0, 0, "测试备份 20 条", RangeMode.TRIAL), (0, 1, "最近", RangeMode.RECENT),
+            (1, 0, "全量备份", RangeMode.ALL), (1, 1, "从", RangeMode.SINCE),
+        ):
             button = ttk.Radiobutton(ranges, text=label, value=mode.value, variable=self.range_var,
                                      command=lambda m=mode: self._select_range_mode(m))
-            button.grid(row=row, column=0, sticky="w", pady=3)
+            button.grid(row=row, column=column, sticky="w", padx=(0, 24 if column == 0 else 0), pady=3)
             self.range_buttons.append(button)
         self.recent_entry = ttk.Entry(ranges, textvariable=self.recent_var, width=12)
-        self.recent_entry.grid(row=1, column=1, sticky="w", padx=(8, 5))
+        self.recent_entry.grid(row=0, column=2, sticky="w", padx=(8, 5), pady=2)
         self.recent_entry.bind("<Button-1>", lambda _event: self._select_range_mode(RangeMode.RECENT)
                                if self.range_var.get() != RangeMode.RECENT.value else None, add="+")
         self.recent_entry.bind("<Return>", lambda _event: self.start(), add="+")
-        ttk.Label(ranges, text="条").grid(row=1, column=2, sticky="w")
+        ttk.Label(ranges, text="条").grid(row=0, column=3, sticky="w")
         self.since_entry = ttk.Entry(ranges, textvariable=self.since_var, width=12)
-        self.since_entry.grid(row=2, column=1, sticky="w", padx=(8, 5))
+        self.since_entry.grid(row=1, column=2, sticky="w", padx=(8, 5), pady=2)
         self.since_entry.bind("<Button-1>", lambda _event: self._select_range_mode(RangeMode.SINCE)
                               if self.range_var.get() != RangeMode.SINCE.value else None, add="+")
         self.since_entry.bind("<Return>", lambda _event: self.start(), add="+")
-        ttk.Label(ranges, text="起（YYYY-MM-DD）").grid(row=2, column=2, sticky="w")
+        ttk.Label(ranges, text="起（YYYY-MM-DD）").grid(row=1, column=3, sticky="w")
         ttk.Label(body, text="保存位置", style="Section.TLabel").pack(anchor="w")
         output = ttk.Frame(body)
         output.pack(fill="x", pady=(5, 5))
@@ -401,28 +406,24 @@ class ImageBackupWindow(tk.Toplevel):
         self.output_entry = ttk.Entry(output, textvariable=self.output_var)
         self.output_entry.pack(side="left", fill="x", expand=True)
         ttk.Label(body, text="按账号分别保存。" + RESUME, style="Muted.TLabel", wraplength=590).pack(anchor="w")
-        actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(14, 12))
+        ttk.Frame(body, height=1, style="Rule.TFrame").pack(fill="x", pady=12)
         self.start_btn = ttk.Button(actions, text="开始图片备份", style="Primary.TButton", command=self.start)
         self.start_btn.pack(side="right")
         self.cancel_btn = ttk.Button(actions, text="取消", style="Quiet.TButton", command=self.cancel, state="disabled")
         self.cancel_btn.pack(side="right", padx=(0, 8))
         self.open_btn = ttk.Button(actions, text="打开备份文件夹", style="Quiet.TButton", command=self.open_folder, state="disabled")
         self.open_btn.pack(side="left")
-        card = ttk.Frame(body, style="Card.TFrame", padding=12)
-        card.pack(fill="both", expand=True)
-        ttk.Label(card, textvariable=self.status_var, style="Status.TLabel").pack(anchor="w")
-        activity_row = ttk.Frame(card)
-        activity_row.pack(fill="x", pady=(8, 6))
+        activity_row = ttk.Frame(body)
+        activity_row.pack(fill="x", pady=(0, 6))
+        ttk.Label(activity_row, textvariable=self.status_var, style="Status.TLabel").pack(side="left")
         self.activity = ActivityIndicator(activity_row)
-        self.activity.pack(side="left")
-        ttk.Label(activity_row, textvariable=self.elapsed_var, style="Muted.TLabel").pack(side="left", padx=(10, 0))
-        ttk.Label(card, textvariable=self.counts_var, justify="left").pack(anchor="w")
-        ttk.Label(card, textvariable=self.note_var, style="Muted.TLabel", wraplength=580, justify="left").pack(anchor="w", pady=(8, 0))
+        ttk.Label(activity_row, textvariable=self.elapsed_var, style="Muted.TLabel").pack(side="right")
+        ttk.Label(body, textvariable=self.counts_var, justify="left").pack(anchor="w")
+        ttk.Label(body, textvariable=self.note_var, style="Muted.TLabel", wraplength=580, justify="left").pack(anchor="w", pady=(8, 0))
         self._range_controls()
         self.bind("<Escape>", lambda _event: self.request_close(), add="+")
         self.protocol("WM_DELETE_WINDOW", self.request_close)
-        app._center_child_window(self, minimum_width=660, minimum_height=640)
+        app._center_child_window(self, minimum_width=660)
         self._after_id = self.after(100, self._poll)
 
     def _select_range_mode(self, mode: RangeMode):
@@ -451,7 +452,7 @@ class ImageBackupWindow(tk.Toplevel):
             w.configure(state="disabled" if running else "normal")
         self.cancel_btn.configure(state="normal" if running else "disabled")
         self._range_controls()
-        for name in ("trial_btn", "export_btn", "login_btn", "clear_login_btn"):
+        for name in ("trial_btn", "export_btn", "login_btn", "clear_login_btn", "my_account_btn"):
             w = getattr(self.app, name)
             if running:
                 self._main_states[name] = str(w.cget("state"))
@@ -461,15 +462,17 @@ class ImageBackupWindow(tk.Toplevel):
         if running:
             self._started_at = time.monotonic()
             self._update_elapsed()
+            self.activity.pack(side="left", padx=self.app._px(10))
             self.activity.start()
+            self.form.canvas.yview_moveto(1)
         else:
             self._update_elapsed()
             self.activity.stop()
+            self.activity.pack_forget()
 
     def _update_elapsed(self):
         if self._started_at is None:
             return
-        from .app import format_elapsed_time
         self.elapsed_var.set(f"用时 {format_elapsed_time(time.monotonic() - self._started_at)}")
 
     def start(self):
@@ -555,8 +558,8 @@ class ImageBackupWindow(tk.Toplevel):
         if payload.result.saved + payload.result.already_present > 0:
             self.useful_root = self.request.backup_root
             self.open_btn.configure(state="normal")
-        # Longer result notes may need more height, using the unchanged app helper.
-        self.app._center_child_window(self, minimum_width=660, minimum_height=640)
+        self.app._center_child_window(self, minimum_width=660)
+        self.form.canvas.yview_moveto(1)
 
     def _poll(self):
         self._after_id = None
@@ -577,7 +580,6 @@ class ImageBackupWindow(tk.Toplevel):
     def open_folder(self):
         if self.useful_root is None:
             return
-        from .app import launch_with_system
         ok, message = launch_with_system(self.useful_root)
         if not ok:
             messagebox.showinfo("打开文件夹", message, parent=self)

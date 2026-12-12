@@ -16,6 +16,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
+from weibo_archive import export_pipeline
 from weibo_archive.client import (
     BATCH_DELAY,
     BATCH_POSTS,
@@ -253,8 +254,8 @@ def test_startup_import():
 def test_alpha4_version_and_gui_launcher():
     from weibo_archive import VERSION_DISPLAY, __version__
 
-    assert __version__ == "0.9.0"
-    assert VERSION_DISPLAY == "0.9.0"
+    assert __version__ == "0.10.0"
+    assert VERSION_DISPLAY == "0.10.0"
 
     app_source = (ROOT / "weibo_archive" / "app.py").read_text(encoding="utf-8")
     assert "from . import VERSION_DISPLAY" in app_source
@@ -368,7 +369,7 @@ def test_windows_preview_packaging_contract():
     from weibo_archive.paths import resource_path
 
     assert APP_TITLE == "Weibo Text Archiver"
-    assert f"{APP_TITLE} · {VERSION_DISPLAY}" == "Weibo Text Archiver · 0.9.0"
+    assert f"{APP_TITLE} · {VERSION_DISPLAY}" == "Weibo Text Archiver · 0.10.0"
     assert TEST_EXPORT_LIMIT == 20
     trial_range = App._selected_range(object(), True)
     assert trial_range.mode is RangeMode.TRIAL
@@ -770,7 +771,7 @@ def test_final_polish_activity_status_and_localized_ui():
         app.withdraw()
         app.update_idletasks()
         assert app.title() == f"{APP_TITLE} · {VERSION_DISPLAY}"
-        assert VERSION_DISPLAY == "0.9.0"
+        assert VERSION_DISPLAY == "0.10.0"
         assert APP_SUBTITLE == "把微博历史整理成便于长期保存与 AI 分析的本地归档"
         assert app.full_output_var.get() is True
         assert app.ai_output_var.get() is True
@@ -841,6 +842,34 @@ def test_final_polish_activity_status_and_localized_ui():
             app.details_btn,
         ):
             assert required_widget.winfo_viewable()
+        app.geometry(f"{app._px(780)}x{app._px(650)}")
+        app.custom_output_var.set(True)
+        app.ai_followers_var.set(True)
+        app.ai_friends_var.set(True)
+        app.ai_private_var.set(True)
+        app.custom_filter = CustomFilterOptions(
+            keywords=("春天", "北京", "天气"), visibility_filter_enabled=True,
+        )
+        app._update_content_controls()
+        app.update()
+        assert app.custom_settings_btn.winfo_viewable()
+        assert app.custom_settings_btn.winfo_width() >= app.custom_settings_btn.winfo_reqwidth()
+        app.custom_filter = CustomFilterOptions()
+        for var in (app.ai_followers_var, app.ai_friends_var, app.ai_private_var):
+            var.set(False)
+        app.custom_options = AI_COMPACT_OPTIONS
+        app._update_content_controls()
+        assert app.visibility_warning.winfo_manager()
+        assert "自定义" in app.visibility_warning.cget("text")
+        app.custom_filter = CustomFilterOptions(
+            visibility_filter_enabled=True, visibilities=frozenset({VisibilityState.PUBLIC}),
+        )
+        app._update_content_controls()
+        assert not app.visibility_warning.winfo_manager()
+        app.custom_filter = CustomFilterOptions()
+        app.custom_options = FULL_ARCHIVE_OPTIONS
+        app.custom_output_var.set(False)
+        app._update_content_controls()
         app.withdraw()
 
         app._start_activity_timer()
@@ -910,7 +939,7 @@ def test_final_polish_activity_status_and_localized_ui():
             if isinstance(widget, ttk.Button)
         }
         assert dialog_buttons["保存设置"].cget("style") == "Primary.TButton"
-        assert dialog_buttons["取消"].cget("style") == "Primary.TButton"
+        assert dialog_buttons["取消"].cget("style") == "Quiet.TButton"
         assert dialog_buttons["保存设置"].winfo_height() == dialog_buttons["取消"].winfo_height()
         by_text = {widget.cget("text"): widget for widget in checkbuttons}
         for label in (
@@ -3572,7 +3601,7 @@ def test_multi_output_fetch_once_and_isolation():
         app_module.load_cookie_header,
         app_module.WeiboClient,
         app_module.save_normalized_archive,
-        app_module.export_markdown,
+        export_pipeline.export_markdown,
     )
     credential_loads = []
     try:
@@ -3641,8 +3670,8 @@ def test_multi_output_fetch_once_and_isolation():
                     }
 
                 app_module.WeiboClient = FakeClient
-                app_module.save_normalized_archive = saved_archives.append
-                app_module.export_markdown = fake_export
+                app_module.save_normalized_archive = lambda a, *, before_commit: saved_archives.append(a)
+                export_pipeline.export_markdown = fake_export
                 worker = FakeWorker()
                 request = app_module.ExportRequest(
                     uid=archive.profile.id,
@@ -3777,7 +3806,7 @@ def test_multi_output_fetch_once_and_isolation():
             app_module.load_cookie_header,
             app_module.WeiboClient,
             app_module.save_normalized_archive,
-            app_module.export_markdown,
+            export_pipeline.export_markdown,
         ) = original_values
 
 
@@ -4064,6 +4093,7 @@ def test_day0_uid_guard_and_user_facing_wording():
         assert app_module.extract_uid(accepted) == expected
 
     assert app_module.extract_uid("https://weibo.com/p/100808123456789") == ""
+    assert not app_module.is_weibo_url_without_uid("https://weibo.com/p/100808123456789")
     assert app_module.extract_uid("https://weibo.com/customname?refer_flag=1001030103_") == ""
     assert app_module.is_weibo_url_without_uid("https://weibo.com/customname?refer_flag=1001030103_")
 
@@ -4120,6 +4150,16 @@ def test_day0_uid_guard_and_user_facing_wording():
         "正在开始读取微博",
     ):
         assert replacement in app_source
+
+
+def test_foreign_urls_are_not_accounts():
+    from weibo_archive.app import extract_uid, is_weibo_url_without_uid
+
+    for url in ("https://example.org/user/123456", "https://weibo.com.example.org/u/123456",
+                "https://weibo.com@other.invalid/123456", "https://[broken/123456",
+                "file:///C:/users/123456", "weibo.com.example.org/u/123456"):
+        assert extract_uid(url) == "", url
+        assert not is_weibo_url_without_uid(url), url
 
 
 def test_bounded_github_update_check():
@@ -4361,15 +4401,15 @@ def test_expired_login_worker_retry_limit_and_frozen_request():
         app_module.load_cookie_header,
         app_module.WeiboClient,
         app_module.save_normalized_archive,
-        app_module.export_markdown,
+        export_pipeline.export_markdown,
     )
     try:
         app_module.load_cookie_header = lambda: "SUB=offline-fixture"
         app_module.WeiboClient = ExpiredClient
-        app_module.save_normalized_archive = lambda _archive: (_ for _ in ()).throw(
+        app_module.save_normalized_archive = lambda _archive, **_kwargs: (_ for _ in ()).throw(
             AssertionError("expired fetch wrote normalized archive")
         )
-        app_module.export_markdown = lambda *_args, **_kwargs: (_ for _ in ()).throw(
+        export_pipeline.export_markdown = lambda *_args, **_kwargs: (_ for _ in ()).throw(
             AssertionError("expired fetch wrote Markdown")
         )
 
@@ -4398,7 +4438,7 @@ def test_expired_login_worker_retry_limit_and_frozen_request():
 
         saved = []
         app_module.WeiboClient = SuccessfulClient
-        app_module.save_normalized_archive = saved.append
+        app_module.save_normalized_archive = lambda a, *, before_commit: saved.append(a)
         with tempfile.TemporaryDirectory(prefix="weibo_auth_resume_") as td:
             output_dir = Path(td)
             successful_request = replace(
@@ -4430,7 +4470,7 @@ def test_expired_login_worker_retry_limit_and_frozen_request():
                     "layout": "full",
                 }
 
-            app_module.export_markdown = successful_export
+            export_pipeline.export_markdown = successful_export
             third = FakeWorker()
             app_module.App._export_worker(
                 third,
@@ -4448,7 +4488,7 @@ def test_expired_login_worker_retry_limit_and_frozen_request():
             app_module.load_cookie_header,
             app_module.WeiboClient,
             app_module.save_normalized_archive,
-            app_module.export_markdown,
+            export_pipeline.export_markdown,
         ) = originals
 
     assert request.export_selections == selections
@@ -5236,6 +5276,69 @@ def test_unknown_ok0_is_not_natural_end():
         raise AssertionError("limited ok=0 response was treated as natural end")
 
 
+def test_timeline_errors_override_empty_signals():
+    import threading
+    from unittest import TestCase
+    from weibo_archive.network import AuthenticationExpired, InvalidResponse, RateLimited
+
+    client = WeiboClient(cookie_header="", cancel_event=threading.Event())
+    client._wait_random = lambda *_: None
+    empty = {"cards": []}
+    for payload, expected in (
+        ({"ok": 0, "msg": "访问频繁", "data": empty}, RateLimited),
+        ({"msg": "访问频繁", "data": empty}, RateLimited),
+        ({"ok": 1, "msg": "安全验证", "data": empty}, RateLimited),
+        ({"ok": 0, "msg": "登录已过期", "data": empty}, AuthenticationExpired),
+        ({"ok": 0, "msg": "请先登录，暂无内容"}, AuthenticationExpired),
+        ({"ok": 0, "data": empty}, InvalidResponse),
+        ({"ok": 1, "data": {"cards": [{"title": "安全验证，暂无微博"}]}}, RateLimited),
+    ):
+        client.http.json = lambda *args, **kwargs: payload
+        with TestCase().assertRaises(expected):
+            client._timeline_page("1234567890", 2)
+    for payload in (
+        {"ok": 0, "msg": "这里还没有内容"},
+        {"ok": 0, "msg": "暂无微博", "data": empty},
+        {"ok": 1, "data": empty},
+    ):
+        client.http.json = lambda *args, **kwargs: payload
+        assert client._timeline_page("1234567890", 2) == ([], True)
+
+
+def test_repeated_old_page_does_not_prove_since_boundary():
+    import threading
+    from unittest.mock import Mock
+
+    client = WeiboClient(cookie_header="", cancel_event=threading.Event())
+    client.preheat = lambda: None
+    client.fetch_profile = lambda uid: UserProfile(uid, "Demo")
+    client._wait_random = lambda *_: None
+    old = _fake_mblog(2, "2025-12-01")
+    pages = [[_fake_mblog(10, "2026-01-10")], [old], [old], [_fake_mblog(9, "2026-01-09")], []]
+    client.http.json = Mock(side_effect=[
+        {"ok": 1, "data": {"cards": [{"mblog": raw} for raw in rows]}} for rows in pages
+    ])
+    archive = client.fetch("1234567890", FetchRange.since_date(date(2026, 1, 1)))
+    assert [p.id for p in archive.posts] == ["10", "9"]
+    assert archive.report.termination is Termination.NATURAL
+
+
+def test_timeline_missing_fields_are_not_empty_bodies():
+    from unittest import TestCase
+
+    rows = extract_mblogs([{"mblog": {"id": "1", "text": "one"}},
+                           {"mblog": {"mid": "2", "text": "", "retweeted_status": {"mid": "3", "text": "three"}}}])
+    first, second = map(parse_post, rows)
+    assert first.id == "1" and second.id == "2" and second.text == ""
+    assert second.retweet.id == "3" and second.retweet.text == "three"
+    with TestCase().assertRaises(ValueError):
+        extract_mblogs([{"mblog": {"id": "1", "text": "one"}}, {"mblog": {"text": "two"}}])
+    for raw in ({"id": "1"}, {"id": "1", "text": None},
+                {"id": "1", "text": "comment", "retweeted_status": {"id": "2"}}):
+        with TestCase().assertRaises(ValueError):
+            parse_post(raw)
+
+
 def test_since_unknown_date_cannot_trigger_early_stop():
     import threading
     from datetime import date
@@ -5652,6 +5755,29 @@ def test_ai2_source_limits_and_parts():
         )
 
 
+def test_ai2_many_parts_keep_room_for_records():
+    from weibo_archive.exporter import export_ai_variant
+
+    archive = _ai2_archive()
+    template = archive.posts[-1]
+    posts = tuple(
+        replace(template, id=str(i + 1), created_at=template.created_at + timedelta(minutes=i),
+                text=f"记录{i} " + "文" * 540)
+        for i in range(80)
+    )
+    bodies = []
+    with tempfile.TemporaryDirectory() as td:
+        results = export_ai_variant(replace(archive, posts=posts), Path(td), AI_COMPACT_OPTIONS,
+                                    "AI分析版", max_part_chars=5000)
+        for index, (path, stats) in enumerate(results, 1):
+            text = path.read_text(encoding="utf-8")
+            assert len(text) == stats["output_chars"] <= 5000
+            assert f"PART {index}/{len(results)}:" in text
+            assert "SIZE_TARGET:" not in text
+            bodies.extend(record["own"] for record in _ai2_parse(text))
+    assert bodies == [[post.text] for post in posts]
+
+
 def test_ai2_reference_snapshots_and_author_identity():
     from weibo_archive.ai_format import render_ai_markdown
 
@@ -5939,6 +6065,10 @@ def test_ai_variant_background_dialog():
             app._open_ai_variant_dialog(app, output)
             win = next(w for w in app.winfo_children() if isinstance(w, tk.Toplevel))
             widgets = list(descendants(win))
+            assert any(
+                app_module.ai_size_text(stats) in str(w.cget("text"))
+                for w in widgets if w.winfo_class() == "TLabel"
+            ), "the size must remain visible even when there is only one output"
             choice = next(w for w in widgets if w.winfo_class() == "TRadiobutton" and str(w.cget("value")) == "400")
             custom_split_radio = next(w for w in widgets if w.winfo_class() == "TRadiobutton" and str(w.cget("value")) == "custom")
             custom_split_entry = next(w for w in widgets if w.winfo_class() == "TEntry")
@@ -5998,6 +6128,22 @@ def test_ai_variant_background_dialog():
                 win.destroy()
                 assert stopped.wait(1)
                 app.update()
+                callback_error.assert_not_called()
+
+                # Switching from a custom source must not open its file as a public AI copy.
+                gate.set()
+                custom_source = dict(output, label="自定义筛选", path=Path(td) / "custom.md")
+                app._open_ai_variant_dialog(app, [custom_source, output])
+                win = next(w for w in app.winfo_children() if isinstance(w, tk.Toplevel))
+                controls = {w.cget("text"): w for w in descendants(win)
+                            if w.winfo_class() in ("TRadiobutton", "TButton")}
+                controls["每条最多保留前 400 字"].invoke()
+                controls["生成"].invoke()
+                wait_for(lambda: str(controls["打开文件"].cget("state")) == "normal")
+                controls["AI 分析版"].invoke()
+                assert str(controls["打开文件"].cget("state")) == "disabled"
+                assert all("result.md" not in str(w.cget("text"))
+                           for w in descendants(win) if w.winfo_class() == "TLabel")
                 callback_error.assert_not_called()
         finally:
             gate.set()
@@ -6510,7 +6656,7 @@ def test_account_identification_and_vanity_profile_resolution():
 
             app_module.load_cookie_header = lambda: "SUB=test"
             app_module.WeiboClient = StubExportClient
-            app_module.save_normalized_archive = lambda _arch: out_dir / "cache.json"
+            app_module.save_normalized_archive = lambda _arch, *, before_commit: out_dir / "cache.json"
 
             worker = FakeWorker()
             req = app_module.ExportRequest(
@@ -6532,6 +6678,16 @@ def test_account_identification_and_vanity_profile_resolution():
             done = [ev for ev in worker.events if ev[1] == "done"]
             assert len(done) == 1
             assert done[0][2]["outputs"][0]["path"].is_file()
+
+            def cache_full(archive, *, before_commit):
+                raise OSError("cache volume full")
+
+            app_module.save_normalized_archive = cache_full
+            worker = FakeWorker()
+            app_module.App._export_worker(worker, 2, threading.Event(), req)
+            summary, = [ev[2] for ev in worker.events if ev[1] == "done"]
+            assert summary["outputs"][0]["path"].is_file()
+            assert any("cache volume full" in item["error"] for item in summary["failures"])
     finally:
         (
             app_module.load_cookie_header,
@@ -6562,6 +6718,169 @@ def test_account_identification_and_vanity_profile_resolution():
                 app.destroy()
         finally:
             app_module.has_saved_login = orig_has_login
+
+
+def test_vanity_html_fallback():
+    import threading
+    from unittest import TestCase
+    from unittest.mock import Mock
+    from weibo_archive.client import InvalidUser
+    from weibo_archive.network import AuthenticationExpired, ChallengeRequired, ResponseData
+
+    client = WeiboClient(cookie_header="", cancel_event=threading.Event())
+    client.http = Mock()
+    client.http.json.return_value = {"ok": 0}
+    target = "https://weibo.com/demo"
+    def mobile(html):
+        return ResponseData(html.encode(), "https://m.weibo.cn/demo", 200, "text/html")
+
+    profile = """<a href="/u/9999999">other</a><script>$CONFIG['oid']='1234567890'</script>"""
+    client.http.request.return_value = mobile(profile)
+    assert client.resolve_profile_url(target) == ("1234567890", "")
+    for html, expected in (("安全验证" + profile, ChallengeRequired),
+                           ("登录 passport" + profile, AuthenticationExpired),
+                           ('<a href="/u/9999999">other</a>', InvalidUser)):
+        client.http.request.return_value = mobile(html)
+        with TestCase().assertRaises(expected):
+            client.resolve_profile_url(target)
+
+
+def test_incremental_preserves_bodies_and_refreshes_visibility():
+    from weibo_archive.offline_archive import merge_incremental_archives
+
+    base = build_archive()
+    post = base.posts[0]
+    existing = replace(base, posts=(post,))
+    private = VisibilityInfo(VisibilityState.PRIVATE, raw_type=1, raw_list_id=0)
+    update = replace(_as_incomplete(post, "preview"), visibility=private,
+                     engagement=Engagement(2, 4, 99), retweet=replace(post.retweet, text="new source"))
+    merged = merge_incremental_archives(existing, replace(base, posts=(update,)))
+    saved, = merged.posts
+    assert saved.text == post.text and saved.retweet.text == "new source"
+    assert saved.visibility == private and saved.engagement == update.engagement
+    assert not filter_archive_visibility(merged, AIVisibilityOptions().included_states)[0].posts
+    # A newly public preview cannot make the old restricted text public.
+    public_preview = _as_incomplete(post, "new public preview")
+    refreshed = merge_incremental_archives(merged, replace(base, posts=(public_preview,)))
+    assert refreshed.posts[0].visibility == replace(
+        public_preview.visibility, state=VisibilityState.UNKNOWN
+    )
+    assert not filter_archive_visibility(refreshed, AIVisibilityOptions().included_states)[0].posts
+
+    degraded = _as_incomplete(post.retweet, "short preview")
+    update = replace(post, text="new comment", retweet=degraded)
+    saved, = merge_incremental_archives(existing, replace(base, posts=(update,))).posts
+    assert saved.text == "new comment" and saved.retweet.text == post.retweet.text
+    changed = replace(update, retweet=replace(degraded, id="other"))
+    saved, = merge_incremental_archives(existing, replace(base, posts=(changed,))).posts
+    assert saved.retweet == changed.retweet
+    tombstone = replace(degraded, author="", author_id=None, text_preview=None,
+                        incomplete_reason=IncompleteReason.PLATFORM_TOMBSTONE)
+    gone = replace(update, retweet=tombstone)
+    saved, = merge_incremental_archives(existing, replace(base, posts=(gone,))).posts
+    assert saved.retweet == post.retweet
+
+
+def test_trial_preserves_existing_snapshot():
+    from unittest.mock import patch
+    from weibo_archive import storage
+    from weibo_archive.offline_archive import load_normalized_archive_file
+
+    full = replace(build_archive(), fetch_range=FetchRange.all())
+    trial = replace(full, posts=full.posts[:1], fetch_range=FetchRange.trial(1))
+    with tempfile.TemporaryDirectory() as td, patch.object(storage, "CACHE_DIR", Path(td)):
+        path = storage.save_normalized_archive(trial)
+        assert load_normalized_archive_file(path) == trial
+        storage.save_normalized_archive(full)
+        storage.save_normalized_archive(trial)
+        assert load_normalized_archive_file(path) == full
+
+
+def test_snapshot_cancel_keeps_previous_cache():
+    from unittest import TestCase
+    from unittest.mock import patch
+    from weibo_archive import storage
+    from weibo_archive.network import Cancelled
+
+    def cancel():
+        raise Cancelled("cancel while saving")
+
+    full = replace(build_archive(), fetch_range=FetchRange.all())
+    with tempfile.TemporaryDirectory() as td, patch.object(storage, "CACHE_DIR", Path(td)):
+        path = storage.save_normalized_archive(full)
+        previous = path.read_bytes()
+        with TestCase().assertRaises(Cancelled):
+            storage.save_normalized_archive(replace(full, posts=full.posts[:1]), before_commit=cancel)
+        assert path.read_bytes() == previous
+        assert list(path.parent.iterdir()) == [path]
+        with patch.object(storage, "MAX_ARCHIVE_JSON_BYTES", len(previous)):
+            oversized = replace(full, profile=replace(full.profile, description="汉" * 500))
+            with TestCase().assertRaises(OSError):
+                storage.save_normalized_archive(oversized)
+            assert path.read_bytes() == previous
+            assert list(path.parent.iterdir()) == [path]
+
+
+def test_cache_requires_snapshot_evidence():
+    from unittest import TestCase
+    from weibo_archive.offline_archive import OfflineArchiveError, export_portable_json, load_normalized_archive_file
+
+    with tempfile.TemporaryDirectory() as td:
+        path, stats = export_portable_json(build_archive(), Path(td))
+        source = path.read_text(encoding="utf-8")
+        assert len(source) == stats["output_chars"]
+        assert len(source.encode("utf-8")) == stats["output_bytes"]
+        for change in (
+            {"fetch_range": {"mode": "since"}},
+            {"fetch_range": {"mode": "recent"}},
+            {"fetch_range": {"mode": "trial", "limit": "²"}},
+        ):
+            path.write_text(json.dumps({**json.loads(source), **change}), encoding="utf-8")
+            with TestCase().assertRaises(OfflineArchiveError):
+                load_normalized_archive_file(path)
+        for change in (
+            {"created_at_provenance": "unknown", "created_at": "2025-02-01T00:00:00"},
+            {"created_at_provenance": "source_wall", "created_at": "2025-02-01T00:00:00+08:00"},
+            {"edited": "false"},
+        ):
+            data = json.loads(source)
+            data["posts"][0].update(change)
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with TestCase().assertRaises(OfflineArchiveError):
+                load_normalized_archive_file(path)
+        for field, key in (("report", "termination"), ("fetch_range", "mode")):
+            data = json.loads(source)
+            del data[field][key]
+            path.write_text(json.dumps(data), encoding="utf-8")
+            with TestCase().assertRaises(OfflineArchiveError):
+                load_normalized_archive_file(path)
+        data = json.loads(source)
+        data["posts"].append(data["posts"][0])
+        path.write_text(json.dumps(data), encoding="utf-8")
+        with TestCase().assertRaises(OfflineArchiveError):
+            load_normalized_archive_file(path)
+
+
+def test_cache_does_not_invent_complete_text():
+    from unittest import TestCase
+    from weibo_archive.offline_archive import OfflineArchiveError, export_portable_json, load_normalized_archive_file
+
+    with tempfile.TemporaryDirectory() as td:
+        path, _ = export_portable_json(build_archive(), Path(td))
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        row = payload["posts"][0]
+        for bad in (None, 123, {}):
+            row["text"] = bad
+            path.write_text(json.dumps(payload), encoding="utf-8")
+            with TestCase().assertRaises(OfflineArchiveError):
+                load_normalized_archive_file(path)
+        row["text"] = ""
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        assert load_normalized_archive_file(path).posts[0].text == ""
+        del row["retweet"]["text"]
+        path.write_text(json.dumps(payload), encoding="utf-8")
+        with TestCase().assertRaises(OfflineArchiveError):
+            load_normalized_archive_file(path)
 
 
 def test_offline_cache_load_merge_and_reexport():
@@ -6769,14 +7088,43 @@ def test_offline_cache_load_merge_and_reexport():
             ui_app = app_module.App(settings_path=Path(td) / "ui_settings.json")
             try:
                 ui_app.withdraw()
-                variant_candidate = ui_app._build_offline_variant_output(loaded, out_dir)
+                variant_candidate = export_pipeline.build_offline_variant_output(
+                    loaded, out_dir, ui_app._ai_visibility(),
+                )
                 assert variant_candidate["stats"]["estimated_tokens"] >= 1
                 assert variant_candidate["variant_source"]["archive"].profile.id == "99887766"
+                for key in ("count", "output_chars", "estimated_tokens"):
+                    assert variant_candidate["stats"][key] == outputs[0]["stats"][key], key
             finally:
                 ui_app.destroy()
     finally:
         storage_module.CACHE_DIR = orig_storage_cache
         paths_module.CACHE_DIR = orig_paths_cache
+
+
+def test_bundle_partial_failure_and_cancellation():
+    from unittest import TestCase
+    from unittest.mock import patch
+    from weibo_archive.network import Cancelled
+    from weibo_archive.offline_archive import load_normalized_archive_file
+
+    archive = replace(build_archive(), fetch_range=FetchRange.all())
+    with tempfile.TemporaryDirectory() as td:
+        folder = Path(td)
+        with patch.object(export_pipeline, "export_offline_html", side_effect=OSError("viewer failed")):
+            paths, notes, failures = export_pipeline.export_bundle(
+                archive, folder, html=True, portable_json=True, image_root=None, before_commit=lambda: None,
+            )
+        backup, = paths
+        assert backup.suffix == ".json" and load_normalized_archive_file(backup) == archive
+        assert len(notes) == len(failures) == 1 and "viewer failed" in failures[0]
+
+        with patch.object(export_pipeline, "export_offline_html", side_effect=Cancelled("closed")):
+            with TestCase().assertRaises(Cancelled):
+                export_pipeline.export_bundle(
+                    archive, folder, html=True, portable_json=True, image_root=None, before_commit=lambda: None,
+                )
+        assert list(folder.iterdir()) == [backup]
 
 
 def test_portable_json_and_offline_html_bundle_export():
@@ -7011,6 +7359,9 @@ def main():
         ("since-date two-page guard", test_client_since_range_requires_two_old_pages),
         ("ambiguous empty page fails closed", test_ambiguous_empty_page_fails_closed),
         ("unknown ok=0 fails closed", test_unknown_ok0_is_not_natural_end),
+        ("timeline errors override empty signals", test_timeline_errors_override_empty_signals),
+        ("independent since-date pages", test_repeated_old_page_does_not_prove_since_boundary),
+        ("missing timeline fields and empty bodies", test_timeline_missing_fields_are_not_empty_bodies),
         ("since-date unknown timestamp guard", test_since_unknown_date_cannot_trigger_early_stop),
         ("relative timestamp boundary guard", test_relative_timestamp_cannot_prove_since_or_frontier),
         ("Windows DPAPI credential storage", test_dpapi_credential_store_and_legacy_migration),
@@ -7020,6 +7371,7 @@ def main():
         ("WEIBO_AI_2 authorship layers, references and round trip", test_ai2_layers_references_and_round_trip),
         ("WEIBO_AI_2 numbering hides filtered records", test_ai2_numbering_does_not_reveal_filtered_records),
         ("WEIBO_AI_2 source limits and multi-part export", test_ai2_source_limits_and_parts),
+        ("WEIBO_AI_2 many-part character budget", test_ai2_many_parts_keep_room_for_records),
         ("WEIBO_AI_2 reference snapshots and author identity", test_ai2_reference_snapshots_and_author_identity),
         ("WEIBO_AI_2 Unicode line attribution", test_ai2_unicode_line_attribution),
         ("WEIBO_AI_2 one-line fields, SELF ranking, part snap", test_ai2_single_line_fields_self_authors_and_part_snap),
@@ -7032,7 +7384,15 @@ def main():
         ("quality polish range, filename and QR expiry", test_quality_polish_range_filename_and_qr_expiry),
         ("UI settings persistence and restore", test_ui_settings_persistence_and_app_restore),
         ("account identification and vanity URL resolution", test_account_identification_and_vanity_profile_resolution),
+        ("vanity HTML profile identity and login states", test_vanity_html_fallback),
+        ("incremental body and visibility updates", test_incremental_preserves_bodies_and_refreshes_visibility),
+        ("trial preserves existing account snapshot", test_trial_preserves_existing_snapshot),
+        ("cancel before publishing a cache snapshot", test_snapshot_cancel_keeps_previous_cache),
+        ("foreign URLs cannot select a Weibo account", test_foreign_urls_are_not_accounts),
+        ("offline snapshot provenance and unique IDs", test_cache_requires_snapshot_evidence),
+        ("offline body integrity", test_cache_does_not_invent_complete_text),
         ("offline Schema-5 cache load, merge and re-export", test_offline_cache_load_merge_and_reexport),
+        ("bundle failure isolation and cancellation", test_bundle_partial_failure_and_cancellation),
         ("portable JSON and offline HTML image-linked export", test_portable_json_and_offline_html_bundle_export),
         ("zero-runtime-dependency audit", test_dependency_audit),
     ]

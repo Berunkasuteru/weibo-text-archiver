@@ -37,8 +37,10 @@ from .parser import (
     parse_created_at_fact,
     parse_post,
     parse_profile,
+    timeline_post_id,
 )
 from .performance import PerformanceMetrics
+from .targets import parse_profile_url
 
 
 API_CONTAINER = "https://m.weibo.cn/api/container/getIndex"
@@ -297,13 +299,13 @@ def identify_logged_in_account(http: HttpClient) -> tuple[str, str]:
     return uid, screen_name
 
 
-def _uid_from_weibo_location(url_or_html: str) -> str:
-    for pattern in (
-        r"/(?:u|profile)/(\d{5,})(?:[/?#\"'&\s]|$)",
-        r"containerid\s*(?:=|:|%3D)\s*['\"]?100505(\d{5,})",
-        r"\$CONFIG\['oid'\]\s*=\s*['\"](\d{5,})['\"]",
-    ):
-        matched = re.search(pattern, url_or_html)
+def _uid_from_weibo_location(url: str) -> str:
+    parsed = urllib.parse.urlsplit(url)
+    matched = re.match(r"/(?:u|profile)/(\d{5,})(?:/|$)", parsed.path)
+    if matched:
+        return matched.group(1)
+    for value in urllib.parse.parse_qs(parsed.query).get("containerid", ()):
+        matched = re.fullmatch(r"100505(\d{5,})", value)
         if matched:
             return matched.group(1)
     return ""
@@ -417,56 +419,18 @@ class WeiboClient:
 
     def resolve_profile_url(self, target_url: str) -> tuple[str, str]:
         """Resolve a Weibo /n/<nickname> or custom domain URL into (uid, screen_name)."""
-        raw = (target_url or "").strip()
-        if not raw:
-            raise InvalidUser("请输入微博账号链接。")
-        candidate = raw
-        if "://" not in candidate and re.match(
-            r"^(?:[A-Za-z0-9-]+\.)*weibo\.(?:com|cn)(?:/|$)",
-            candidate,
-            re.IGNORECASE,
-        ):
-            candidate = "https://" + candidate
-        try:
-            parsed = urllib.parse.urlsplit(candidate)
-        except ValueError as exc:
-            raise InvalidUser("微博主页链接格式无效。") from exc
-        host = (parsed.hostname or "").lower()
-        if (
-            host != "weibo.com"
-            and not host.endswith(".weibo.com")
-            and host != "weibo.cn"
-            and not host.endswith(".weibo.cn")
-        ):
-            raise InvalidUser("仅支持解析 weibo.com / weibo.cn 的账号主页链接。")
-
-        segments = [
-            urllib.parse.unquote(seg).strip()
-            for seg in parsed.path.split("/")
-            if seg.strip()
-        ]
-        folded = {seg.casefold() for seg in segments}
-        if folded & {"detail", "status"}:
+        target = parse_profile_url(target_url)
+        if target.single_post:
             raise InvalidUser("这里需要账号主页链接，不是单条微博链接。")
-
-        direct_uid = _uid_from_weibo_location(candidate)
-        if not direct_uid and segments and re.fullmatch(r"\d{5,}", segments[0]):
-            if len(segments) == 1:
-                direct_uid = segments[0]
-        if direct_uid:
-            profile = self.fetch_profile(direct_uid)
+        if target.uid:
+            profile = self.fetch_profile(target.uid)
             return profile.id, profile.screen_name
-
-        if not segments:
-            raise InvalidUser("链接中缺少用户路径，请提供完整主页链接或数字 UID。")
+        if not target.name:
+            raise InvalidUser("请输入有效的 weibo.com 或 weibo.cn 账号主页链接。")
 
         self._emit("正在解析昵称 / 个性域名主页…")
-        if len(segments) >= 2 and segments[0].casefold() == "n":
-            params = {"screen_name": segments[1]}
-            mobile_path = "n/" + urllib.parse.quote(segments[1], safe="")
-        else:
-            params = {"custom": segments[0]}
-            mobile_path = urllib.parse.quote(segments[0], safe="")
+        params = {"screen_name" if target.nickname else "custom": target.name}
+        mobile_path = ("n/" if target.nickname else "") + urllib.parse.quote(target.name, safe="")
 
         try:
             js = self.http.json(
@@ -514,23 +478,19 @@ class WeiboClient:
             resp = None
 
         if resp is not None:
+            text = resp.body.decode("utf-8", errors="replace")
+            category = classify_non_json_response(text, resp.content_type)
+            if category == "challenge_html":
+                raise ChallengeRequired("微博要求安全验证，请稍后重试。")
+            if category == "login_html":
+                raise AuthenticationExpired("微博登录已过期，需要重新扫码。")
             resolved = _uid_from_weibo_location(resp.url)
             if resolved:
                 return resolved, ""
-            text = resp.body.decode("utf-8", errors="replace")
-            category, detail = classify_non_json_response(
-                url=resp.url,
-                status=resp.status,
-                content_type=resp.content_type,
-                body=resp.body,
-            )
-            if category == "challenge":
-                raise ChallengeRequired(detail)
-            if category == "login":
-                raise AuthenticationExpired(detail)
-            resolved = _uid_from_weibo_location(text)
-            if resolved:
-                return resolved, ""
+            # A profile page can link to many unrelated accounts.
+            owner = re.search(r"""\$CONFIG\[['"]oid['"]\]\s*=\s*['"](\d{5,})['"]""", text)
+            if owner:
+                return owner.group(1), ""
 
         raise InvalidUser(
             "无法解析该昵称或个性域名主页对应的数字 UID，请检查链接或改用数字 UID。"
@@ -585,7 +545,7 @@ class WeiboClient:
         self._enforce_long_text_safety_fuse(attempts)
 
     def _fetch_full_text_html(self, raw: dict) -> str:
-        post_id = str(raw.get("id") or "")
+        post_id = timeline_post_id(raw)
         if not post_id:
             raise IncompleteContent("长微博缺少 ID，无法获取全文。")
 
@@ -817,7 +777,7 @@ class WeiboClient:
                 top_reason = exc.reason
 
         rt = hydrated.get("retweeted_status")
-        if isinstance(rt, dict) and rt.get("id") and _is_long(rt):
+        if isinstance(rt, dict) and _is_long(rt):
             try:
                 hydrated["retweeted_status"] = _merge_long_text(
                     rt,
@@ -868,41 +828,33 @@ class WeiboClient:
             performance_category="timeline",
         )
 
-        if "data" not in js:
-            msg = str(js.get("msg") or "")
-            empty_markers = ("这里还没有内容", "暂无微博", "暂无内容")
-            if js.get("ok") == 0 and any(marker in msg for marker in empty_markers):
-                return [], True
+        # A challenge can accompany an empty card list even without an ok field.
+        msg = str(js.get("msg") or "")
+        combined = f"{msg}\n{js.get('url') or ''}".lower()
+        limit_markers = ("访问频次", "频繁", "异常", "限制")
+        if "验证" in msg:
+            self.performance.increment_error("challenge")
+            raise RateLimited("微博要求额外验证。请稍后再试；本次不会生成伪完整备份。")
+        if "登录" in msg or "login" in combined or "passport" in combined:
+            self.performance.increment_error("auth_expired")
+            raise AuthenticationExpired("微博登录已过期，需要重新扫码。")
+        if any(marker in msg for marker in limit_markers):
+            raise RateLimited("微博限制了访问。请稍后再试；本次不会生成伪完整备份。")
 
-            # Fail closed: an unknown ok=0 response is never treated as the end
-            # of the timeline. Anti-bot JSON often has no challenge URL.
-            url = str(js.get("url") or "")
-            combined = f"{msg}\n{url}".lower()
-            challenge_markers = ("验证", "验证码", "安全验证")
-            if any(marker in msg for marker in challenge_markers):
-                self.performance.increment_error("challenge")
-                raise RateLimited(
-                    "微博要求额外验证或限制了访问。请稍后再试；本次不会生成伪完整备份。"
-                )
-            if "登录" in msg or "login" in combined or "passport" in combined:
-                self.performance.increment_error("auth_expired")
-                raise AuthenticationExpired("微博登录已过期，需要重新扫码。")
-            limit_markers = ("访问频次", "频繁", "异常", "限制")
-            if any(marker in msg for marker in limit_markers):
-                raise RateLimited(
-                    "微博要求额外验证或限制了访问。请稍后再试；本次不会生成伪完整备份。"
-                )
-            raise InvalidResponse(
-                "微博列表响应缺少 data，且不能证明这是自然结束。"
-                + (f" 返回信息：{msg}" if msg else "")
-            )
-
-        data = js.get("data") or {}
+        empty_markers = ("这里还没有内容", "暂无微博", "暂无内容")
+        data = js.get("data")
         cards = data.get("cards") if isinstance(data, dict) else None
+        if js.get("ok") == 0:
+            if ("data" not in js or cards == []) and any(marker in msg for marker in empty_markers):
+                return [], True
+            raise InvalidResponse("微博列表返回异常，不能证明这是自然结束。")
         if not isinstance(cards, list):
             raise InvalidResponse("微博列表响应中的 cards 不是数组。")
 
-        mblogs = extract_mblogs(cards)
+        try:
+            mblogs = extract_mblogs(cards)
+        except ValueError as exc:
+            raise InvalidResponse(str(exc)) from exc
         if mblogs:
             return mblogs, False
 
@@ -913,20 +865,16 @@ class WeiboClient:
 
         # Some accounts/pages return a human-readable empty-content card.
         card_text = json.dumps(cards, ensure_ascii=False)
-        if "这里还没有内容" in card_text or "暂无微博" in card_text or "暂无内容" in card_text:
-            return [], True
-
         # Captcha / anti-bot / unknown card layouts must fail loudly instead of
         # becoming a false "complete archive".
-        if any(
-            token in card_text
-            for token in ("验证码", "访问频次", "异常", "验证", "登录")
-        ):
+        if any(token in card_text for token in (*limit_markers, "验证", "登录")):
             self.performance.increment_error("challenge")
             raise RateLimited(
                 "微博返回了验证/限制页面，本次抓取不能证明完整性。请稍后再试。"
             )
 
+        if any(marker in card_text for marker in empty_markers):
+            return [], True
         raise InvalidResponse(
             "微博列表返回了非空卡片，但其中没有可识别微博。"
             "为避免误判为自然结束，导出已停止。"
@@ -965,6 +913,7 @@ class WeiboClient:
         profile = self.fetch_profile(uid)
 
         posts_by_id: dict[str, Post] = {}
+        boundary_seen: set[str] = set()
         page = 1
         consecutive_old_pages = 0
         consecutive_no_new_pages = 0
@@ -1018,7 +967,11 @@ class WeiboClient:
                 page_dates_complete = bool(absolute_dates) and (
                     len(absolute_dates) == len(timeline_mblogs)
                 )
-                if page_dates_complete and all(
+                # A replay of an old page is not independent evidence of progress.
+                page_ids = {timeline_post_id(raw) for raw in timeline_mblogs}
+                fresh_page = bool(page_ids - boundary_seen)
+                boundary_seen.update(page_ids)
+                if fresh_page and page_dates_complete and all(
                     d < fetch_range.since for d in absolute_dates
                 ):
                     consecutive_old_pages += 1
@@ -1042,8 +995,8 @@ class WeiboClient:
                     # Defensive: ignore recommendation cards if they ever appear.
                     continue
 
-                raw_id = str(raw.get("id") or raw.get("mid") or "")
-                if raw_id and raw_id in posts_by_id:
+                raw_id = timeline_post_id(raw)
+                if raw_id in posts_by_id:
                     continue
 
                 created_at, created_at_provenance = _created_at_fact_of(raw)
@@ -1063,8 +1016,6 @@ class WeiboClient:
                     retweet_incomplete_reason=hydration.retweet_incomplete_reason,
                 )
                 self._validate_post_hydration(post, hydration)
-                if not post.id:
-                    continue
                 posts_by_id[post.id] = post
                 self.posts_since_batch_rest += 1
                 self.posts_since_session_rest += 1

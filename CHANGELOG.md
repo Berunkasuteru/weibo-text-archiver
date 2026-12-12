@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.10.0
+
+- **Safer snapshots.** A 20-post trial preserves an existing cache. Cancelled and oversized writes leave the previous snapshot intact. The cache and portable JSON writers stream records and share the reader's 128 MiB limit.
+- **More reliable timelines.** Login challenges and rate limits take priority over empty-page signals. Repeated pages cannot establish a date boundary. Incremental updates retain complete comments and reposted sources independently.
+- **AI exports.** Previews use the same filters and renderer as saved files. Volume planning includes headers and repeated-source references in the character budget. Switching sources or size limits clears the previous file shortcut.
+- **Offline work.** Cache scans and local exports run in the background. JSON and HTML report results independently. The reader rejects duplicate post IDs, inconsistent timestamps, and missing fetch details.
+- **Windows interface.** A compact main form, scrollable dialogs, and per-file actions keep controls accessible on smaller displays. The UI flags AI selections that may include non-public posts and reports cache failures alongside successful files.
+
 ## 0.9.0
 
 - **Signed-In Account Detection & Vanity URL Resolution** — Added `填入我的账号` (`identify_logged_in_account`) to query the authenticated UID and display name on demand and after QR login, plus worker-side `resolve_profile_url` support for `/n/<nickname>` and custom Weibo profile domain links. Expanded URL/UID parsing (`extract_uid` and `is_obvious_single_post_url`) for `/p/100505<uid>`, `/profile/<uid>`, `/<uid>`, `/<uid>/<tab>`, while rejecting `100808` super-topic IDs and single-post URLs cleanly.

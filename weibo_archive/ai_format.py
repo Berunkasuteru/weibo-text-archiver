@@ -8,11 +8,13 @@ a reader does not have to count.
 from __future__ import annotations
 
 import re
+from bisect import bisect_right
 from collections import Counter
 from collections.abc import Callable, Sequence
 from dataclasses import replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 
+from .archive_time import archive_offset, calendar_time, offset_text, post_id_key
 from .export_options import DateFormat, ExportLayout, ExportOptions
 from .markdown_v5 import clean_profile_value, normalize_text
 from .models import (
@@ -62,29 +64,12 @@ def estimate_tokens(text: str) -> int:
     return letters + digits + len(re.sub(r"[A-Za-z0-9 ]", "", text))
 
 
-def _offset_text(value: datetime) -> str:
-    raw = value.strftime("%z")
-    return f"{raw[:3]}:{raw[3:]}" if raw else ""
-
-
-def _default_offset(posts: Sequence[Post]) -> str:
-    offsets = Counter(
-        _offset_text(post.created_at)
-        for post in posts
-        if post.created_at is not None
-        and post.created_at_provenance is TimestampProvenance.SOURCE_OFFSET
-    )
-    if not offsets:
-        return ""
-    return min(offsets, key=lambda offset: (-offsets[offset], offset))
-
-
 def _time_text(post: Post, default_offset: str, date_only: bool) -> str:
     if post.created_at is None:
         return "TIME_UNKNOWN"
     text = post.created_at.strftime("%Y-%m-%d" if date_only else "%Y-%m-%d %H:%M")
     if post.created_at_provenance is TimestampProvenance.SOURCE_OFFSET:
-        offset = _offset_text(post.created_at)
+        offset = offset_text(post.created_at)
         if offset != default_offset:
             text += offset
     else:
@@ -95,40 +80,18 @@ def _time_text(post: Post, default_offset: str, date_only: bool) -> str:
     return text
 
 
-def _id_key(post: Post):
-    # isdigit() also accepts non-ASCII digits such as "²", which int() rejects.
-    numeric = post.id.isascii() and post.id.isdigit()
-    return (1, int(post.id)) if numeric else (0, post.id)
-
-
-def _calendar_time(post: Post, default_offset: str) -> datetime | None:
-    """Sorting/grouping clock only; never modify the source timestamp or provenance."""
-    value = post.created_at
-    if value is None:
-        return None
-    if value.utcoffset() is not None:
-        offset = timedelta()
-        if default_offset:
-            sign = -1 if default_offset.startswith("-") else 1
-            offset = sign * timedelta(
-                hours=int(default_offset[1:3]), minutes=int(default_offset[4:6])
-            )
-        value = value.astimezone(timezone(offset))
-    return value.replace(tzinfo=None)
-
-
 def _chronological(
     posts: Sequence[Post], default_offset: str | None = None
 ) -> list[Post]:
     """Known offsets sort by instant; offset-free times borrow the sorting clock."""
     if default_offset is None:
-        default_offset = _default_offset(posts)
+        default_offset = archive_offset(posts)
 
     def key(post: Post):
-        value = _calendar_time(post, default_offset)
+        value = calendar_time(post, default_offset)
         if value is None:
-            return (1, datetime.min, _id_key(post))
-        return (0, value, _id_key(post))
+            return (1, datetime.min, post_id_key(post))
+        return (0, value, post_id_key(post))
 
     return sorted(posts, key=key)
 
@@ -203,11 +166,6 @@ def _text_lines(value: object) -> list[str]:
     return text.splitlines() if text else []
 
 
-def _year_of(post: Post, default_offset: str) -> str:
-    value = _calendar_time(post, default_offset)
-    return f"{value.year:04d}" if value is not None else "TIME_UNKNOWN"
-
-
 def split_archive_for_parts(
     archive: Archive,
     max_part_chars: int,
@@ -226,7 +184,7 @@ def split_archive_for_parts(
     if source_body_limit is not None and source_body_limit < 0:
         raise ValueError("source_body_limit must not be negative")
     if default_offset is None:
-        default_offset = _default_offset(archive.posts)
+        default_offset = archive_offset(archive.posts)
     posts = _chronological(archive.posts, default_offset)
     if measure is None:
         def measure(part):
@@ -242,7 +200,7 @@ def split_archive_for_parts(
     if not posts or measure(whole) <= max_part_chars:
         return [whole]
 
-    calendars = [_calendar_time(post, default_offset) for post in posts]
+    calendars = [calendar_time(post, default_offset) for post in posts]
     months = [(value.year, value.month) if value else None for value in calendars]
     boundaries = [i for i in range(1, len(posts)) if months[i] != months[i - 1]]
     parts = []
@@ -264,9 +222,9 @@ def split_archive_for_parts(
         if end < len(posts) and months[end - 1] == months[end]:
             # Snap back to a month boundary only when that part stays at least half as
             # full as the size-based cut; otherwise a lone early record would get its own file.
-            snapped = max((i for i in boundaries if start < i <= end), default=end)
-            if 2 * (snapped - start) >= end - start:
-                end = snapped
+            pos = bisect_right(boundaries, end)
+            if pos and 2 * (boundaries[pos - 1] - start) >= end - start:
+                end = boundaries[pos - 1]
         parts.append(slice_archive(start, end))
         start = end
     return parts
@@ -275,10 +233,10 @@ def split_archive_for_parts(
 def part_period(archive: Archive, default_offset: str | None = None) -> str:
     """First~last month covered by a part, for file headers and part lists."""
     if default_offset is None:
-        default_offset = _default_offset(archive.posts)
+        default_offset = archive_offset(archive.posts)
     timed = sorted(
         value for post in archive.posts
-        if (value := _calendar_time(post, default_offset)) is not None
+        if (value := calendar_time(post, default_offset)) is not None
     )
     if not timed:
         return "TIME_UNKNOWN"
@@ -363,7 +321,7 @@ def render_ai_markdown(
     uid = normalize_optional_uid(profile.id)
     username = _one_line(profile.screen_name) or profile.id
     if default_offset is None:
-        default_offset = _default_offset(archive.posts)
+        default_offset = archive_offset(archive.posts)
     posts = _chronological(archive.posts, default_offset)
     total = len(posts)
     date_only = options.date_format is DateFormat.DATE_ONLY
@@ -372,19 +330,15 @@ def render_ai_markdown(
     visibility_states = {post.visibility.state for post in posts}
     mark_visibility = len(visibility_states) > 1
 
-    source_counts = Counter(
-        _one_line(post.source) for post in posts if _one_line(post.source)
-    )
-    source_codes = (
-        {
+    source_codes = {}
+    if options.include_source:
+        source_counts = Counter(source for post in posts if (source := _one_line(post.source)))
+        source_codes = {
             source: f"S{index}"
             for index, source in enumerate(
                 sorted(source_counts, key=lambda s: (-source_counts[s], s)), 1
             )
         }
-        if options.include_source
-        else {}
-    )
 
     kinds: Counter = Counter()
     by_year: dict[str, Counter] = {}
@@ -425,11 +379,12 @@ def render_ai_markdown(
             if not own_lines:
                 flags.append("EMPTY")
 
-        year = _year_of(post, default_offset)
+        cal = calendar_time(post, default_offset)
+        year = f"{cal.year:04d}" if cal is not None else "TIME_UNKNOWN"
         kinds[kind] += 1
         by_year.setdefault(year, Counter())[kind] += 1
-        if post.created_at is not None:
-            months.setdefault(year, Counter())[_calendar_time(post, default_offset).month] += 1
+        if cal is not None:
+            months.setdefault(year, Counter())[cal.month] += 1
         if own_lines:
             own_text_records += 1
             own_text_chars += len("\n".join(own_lines))
@@ -445,20 +400,17 @@ def render_ai_markdown(
         head = [f"W{index}", _time_text(post, default_offset, date_only)]
         if mark_visibility:
             head.append("VIS=" + post.visibility.state.name)
-        source_code = source_codes.get(_one_line(post.source))
-        if source_code:
+        if source_codes and (source_code := source_codes.get(_one_line(post.source))):
             head.append(source_code)
         if options.include_location:
             for location in _location_tokens(post):
                 head.append(location)
                 seen = locations.setdefault(location, [0, None, None])
                 seen[0] += 1
-                if post.created_at is not None:
-                    cal = _calendar_time(post, default_offset)
-                    if cal is not None:
-                        day = cal.strftime("%Y-%m-%d")
-                        seen[1] = min(seen[1], day) if seen[1] else day
-                        seen[2] = max(seen[2], day) if seen[2] else day
+                if cal is not None:
+                    day = cal.strftime("%Y-%m-%d")
+                    seen[1] = min(seen[1], day) if seen[1] else day
+                    seen[2] = max(seen[2], day) if seen[2] else day
         media_text = _media_text(post)
         if media_text:
             head.append(media_text)
@@ -502,7 +454,7 @@ def render_ai_markdown(
                 rt_head.append(rt_media)
 
             incomplete_source = retweet.content_state is ContentState.INCOMPLETE
-            body_text = normalize_text(retweet.text_preview if incomplete_source else retweet.text)
+            body_text = content[1]
             if incomplete_source:
                 rt_head.append("INCOMPLETE")
             elif not body_text:

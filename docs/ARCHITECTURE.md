@@ -1,119 +1,59 @@
-# Weibo Text Archiver Architecture
+# Architecture
 
-The architecture establishes strict boundaries between upstream Weibo API payloads, normalized domain models, local persistence, and output renderers.
+[Weibo Text Archiver](../README.md) keeps acquisition, storage, and presentation separate. A fetch produces one immutable `Archive`. Each Markdown output filters that snapshot independently.
 
-## Repository Layout
-
-```text
-.
-├── WeiboTextArchiver.pyw      Windows no-console GUI launcher
-├── weibo_archive/             Application package and bundled icon assets (`assets/`)
-│   ├── app.py / tasking.py / update_check.py
-│   ├── auth.py / credentials.py / security.py / paths.py
-│   ├── network.py / client.py / htmltext.py / parser.py / models.py / storage.py / performance.py
-│   ├── export_options.py / exporter.py / ai_format.py / markdown_v5.py
-│   └── image_models.py / image_parser.py / image_client.py / image_downloader.py / image_manifest.py / image_backup.py / image_ui.py
-├── vendor/                    Third-party vendored python-qrcode, notices, and licenses
-├── tests/                     Offline suites (run_tests.py, test_image_core.py, test_image_ui.py), fixtures, goldens
-├── tools/                     Build spec, env check, icon generator, Windows launchers & ZIP packager
-└── docs/                      Architecture, durable decisions, source provenance, and security policy
-```
-
-## Data Flow
+## Text and offline exports
 
 ```text
-Weibo HTTPS
-    │
-    ▼
-network.py
-    │  bytes / JSON
-    ▼
-client.py
-    │  raw API objects
-    ▼
-parser.py
-    │
-    ▼
-models.py                ← frozen dataclasses / stable product vocabulary
-    │
-    ├──────────────► storage.py       normalized local cache (schema 5)
-    │
-    ▼
-exporter.py ◄──────── frozen ExportOptions snapshot ◄──────── GUI preset/custom
-    │
-    ▼
-markdown_v5.py           Full & Custom layouts (plus retained WEIBO_AI_1 baseline)
-ai_format.py             AI Analysis layout (WEIBO_AI_2), rendered from frozen models
-    │
-    └──────────────► selected Full / AI Analysis / Custom Markdown outputs
+Weibo HTTPS → network.py → client.py → parser.py ─┐
+Schema 5 JSON → offline_archive.py ───────────────┴→ Archive
+                                                     ├─ storage.py → local cache
+                                                     └─ export_pipeline.py
+                                                        ├─ offline_archive.py → JSON / HTML
+                                                        └─ export_options.py → exporter.py
+                                                           ├─ markdown_v5.py → Full
+                                                           └─ ai_format.py → WEIBO_AI_2
 ```
 
-Authentication uses a dedicated flow:
+- `targets.py` parses profile URLs and ranges for text and image tasks. `network.py` handles HTTPS, response limits, and retry timing. `client.py` resolves accounts, fetches pages, and retrieves long text. `performance.py` tracks request and wait times.
+- `parser.py` translates upstream fields into frozen models. A missing engagement count stays unknown. Only an explicit zero counts as zero.
+- `offline_archive.py` validates snapshots on request. Incremental updates overlap by one day and merge by post ID. Comments and reposted sources retain complete bodies independently. `archive_time.py` supplies the shared calendar for merging, AI output, and HTML.
+- `export_pipeline.py` applies each Markdown selection independently. The offline AI preview and the saved file use the same filters, provenance, and renderer. Full Archive, JSON, and HTML use the whole snapshot. A failed HTML export still allows a JSON backup.
+- `storage.py` streams JSON one post at a time and enforces the reader’s 128 MiB limit. Writers stage files in the destination directory and check cancellation before publication. Exports get a new name on collision. A regular fetch replaces the cache. A trial can only create the first snapshot.
 
-```text
-auth.py → Weibo Passport QR SSO → local DPAPI-protected credential
+## Integrity rules
+
+**Pagination.** A successful empty page or a recognized end message can terminate a fetch. Login, challenge, and rate-limit signals take priority. Stopping at a date requires two consecutive older pages with fresh IDs and reliable dates. Pinned posts cannot establish this boundary.
+
+**Text.** The client retrieves long text before rendering. A post and its reposted source have separate completeness states. Two cases can produce `INCOMPLETE` records.
+
+1. Both long-text endpoints confirm a permission boundary. The timeline snippet stays in `text_preview`.
+2. A reposted source matches a known platform notice and the expected missing author, source, and engagement fields. The notice is excluded from author text and previews.
+
+Other unresolved acquisition failures stop the fetch. A verified empty string and a missing body have distinct meanings in both the live parser and the cache reader.
+
+**AI files.** The renderer assigns local numbers in chronological order and only reuses bodies within a file. The planner measures rendered text after deduplication, prefers month boundaries, and budgets for the part header. A single oversized record stays intact and carries a `SIZE_TARGET` notice. See [D026](DECISIONS.md#d026--ai-analysis-layout-separates-authorship-and-is-verifiable-by-a-reader).
+
+## Desktop and image backup
+
+`app.py` freezes the selected options and coordinates online work through `tasking.py`. Cancellation advances the task generation so late events cannot update the active UI. `settings.py` stores preferences. `auth.py` and `credentials.py` handle QR login and local credentials. See the [security model](SECURITY.md) for network and storage boundaries.
+
+`offline_ui.py` keeps a table of snapshot summaries and the last opened archive. Cache scans, loading, and local exports run through `DialogTask` in `ui_common.py`. Each operation has its own result queue. Tk polls it on the main thread. Closing a dialog stops delivery and cancels pending writes. Already published files remain available.
+
+The image window has its own traversal, parser, downloader, and schema 1 manifest. It tracks declared counts, returned slots, and gaps separately. Downloads are sequential. Reruns verify existing files before reuse. The HTML exporter reads the manifest to link local images. Image results never determine text completeness.
+
+## Development and Windows build
+
+The runtime uses the Python standard library, Tk, and vendored `qrcode`. Use the [offline tests](../README.md#run-from-source) for verification. The optional environment check inspects imports, compilation, and assets.
+
+```powershell
+python tools/build/environment_check.py
 ```
 
-The GUI (`app.py`) is responsible only for:
+To build a release, run the following command from the repository root. It installs build-only dependencies in `.venv-build`, **clears `build/`, `dist/`, and `release/`**, regenerates the icons, and packages the PyInstaller directory.
 
-```text
-input/preset → resolve immutable options → task orchestration → progress → result
+```powershell
+tools\windows\BUILD_WINDOWS.bat
 ```
 
-Presentation options only enter `exporter.py` and the renderers. They never enter `parser.py`, `network.py`, or `models.py`, and never prune the normalized archive written by `storage.py`.
-
-## Core Invariants
-
-### 1. Exporters never inspect raw Weibo JSON
-
-`Post` and `UserProfile` act as the firewall between upstream API payloads and Markdown outputs. Renderers consume frozen dataclasses only; if Weibo changes field names or nesting, changes stay inside `parser.py` and `client.py`.
-
-### 2. Missing data is distinct from zero
-
-In `models.py`:
-
-- `0` means the upstream response explicitly reported zero.
-- `None` means the field was omitted or could not be reliably parsed.
-
-### 3. Stale background tasks cannot mutate active UI state
-
-Every worker event carries a `generation` counter. The UI discards any event whose `generation` does not match the active generation. Cancelling a task immediately increments `generation`, preventing background threads from overwriting current UI state.
-
-### 4. Long text is either proven complete or explicitly marked incomplete
-
-When a post is flagged `isLongText`, the client must hydrate its full text. Two evidence-bounded paths may produce an `INCOMPLETE` `Post` node:
-
-1. **Confirmed Permission Boundary** — Both approved full-text endpoints (`extend` and `detail`) for the same post node independently classify as `no_view_permission_html`. The node records `text = None`, preserves the visible timeline snippet in `text_preview`, and sets `content_state = INCOMPLETE`.
-2. **Confirmed Platform Tombstone** — A nested repost matches both a controlled platform unavailability notice and the structural signature of a deleted/unavailable post (missing author identity, source, and engagement metadata). It records `text = None`, `text_preview = None`, `incomplete_reason = PLATFORM_TOMBSTONE`, and `content_state = INCOMPLETE`.
-
-Top-level posts and reposted originals maintain independent completeness states. All other network, authentication, challenge, schema, or ID-mismatch errors fail closed rather than falling back to truncated timeline previews.
-
-## Visibility and Normalized Cache Schema
-
-Visibility provenance flows in one direction:
-
-```text
-timeline response → parser normalization → frozen Post.visibility → Archive → local Full / AI / Custom filtering
-```
-
-- Top-level posts map known visibility codes to `PUBLIC`, `FOLLOWERS`, `FRIENDS`, `PRIVATE`, or `UNKNOWN`.
-- Full Archive outputs all fetched records without visibility filtering; AI Analysis Edition (public-only by default) and Custom Export filter locally from the same frozen `Archive`.
-- `storage.py` currently writes normalized cache **schema version 5** (adding `Post.checkin` alongside IP `location`, `platform_tombstone` semantics from schema 4, visibility provenance from schema 3, and timestamp/UID provenance from schema 2).
-
-## Independent Image Backup
-
-```text
-timeline raw
-├─ text client/parser  → Post / Archive → Markdown
-└─ image client/parser → ImageRecord / ImageAsset → CDN downloader / manifest.json
-```
-
-The Image Backup tool (`image_backup.py`, `image_client.py`, `image_downloader.py`, `image_manifest.py`, `image_models.py`, `image_parser.py`, `image_ui.py`) runs as an independent workflow with its own timeline traversal, frozen request state, window, and `manifest.json` (schema 1):
-
-- It saves only images explicitly returned by the timeline response and downloadable from Sina CDN (standard photos, GIFs, and Live Photo still frames; videos, covers, and avatars are excluded).
-- It preserves declared counts, returned slot counts, and enumeration gaps separately.
-- Image CDN requests use a dedicated, credential-free HTTPS client with sequential pacing, signature/size/SHA-256 verification, and atomic file + manifest commits.
-
-## Runtime Dependency Policy
-
-At runtime, `weibo_archive/` relies on the Python standard library, `tkinter`, and vendored `qrcode` (for QR matrix generation). It never imports `requests`, `playwright`, `selenium`, or `PIL`, never spawns subprocesses or runs `pip`, never downloads remote code, and never disables TLS certificate verification.
+The packager verifies ZIP metadata, including nested archives, and writes `WeiboTextArchiver_Windows.zip` and `SHA256.txt` to `release/`.

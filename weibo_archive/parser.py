@@ -231,6 +231,10 @@ def _media_info(raw: dict, article_from_text: bool) -> MediaInfo:
     return MediaInfo(images=image_count, videos=video_count, article=article)
 
 
+def timeline_post_id(raw: dict) -> str:
+    return str(raw.get("id") or raw.get("mid") or "").strip()
+
+
 def parse_post(
     raw: dict,
     *,
@@ -243,15 +247,16 @@ def parse_post(
     if not isinstance(raw, dict):
         raise ValueError("post payload is not an object")
 
-    visible_text, location_from_html, article_from_text = html_to_text(
-        raw.get("text", "")
-    )
+    text = raw.get("text")
+    if incomplete_reason is None and not isinstance(text, str):
+        raise ValueError("微博缺少有效正文，无法确认内容完整。")
+    visible_text, location_from_html, article_from_text = html_to_text(text)
 
     user = raw.get("user") or {}
     author = str(user.get("screen_name") or "") if isinstance(user, dict) else ""
     raw_author_id = user.get("id") if isinstance(user, dict) else None
     author_id = normalize_optional_uid(raw_author_id)
-    post_id = str(raw.get("id") or raw.get("mid") or "")
+    post_id = timeline_post_id(raw)
     source = strip_html(raw.get("source") or "")
     engagement = Engagement(
         reposts=parse_count(raw.get("reposts_count")),
@@ -285,7 +290,9 @@ def parse_post(
 
     retweet = None
     retweeted_status = raw.get("retweeted_status")
-    if allow_retweet and isinstance(retweeted_status, dict) and retweeted_status.get("id"):
+    if allow_retweet and retweeted_status is not None:
+        if not isinstance(retweeted_status, dict) or not timeline_post_id(retweeted_status):
+            raise ValueError("转发原文缺少有效微博 ID。")
         # One explicit retweet layer is enough for the archive model. If Weibo ever
         # starts returning nested retweets again, the raw-parser contract test should fail.
         retweet = parse_post(
@@ -403,7 +410,10 @@ def parse_profile(uid: str, basic_json: dict, detail_json: Optional[dict] = None
 def extract_mblogs(cards) -> list[dict]:
     result: list[dict] = []
     for card in _walk_cards(cards or []):
-        mblog = card.get("mblog")
-        if isinstance(mblog, dict) and mblog.get("id"):
-            result.append(mblog)
+        if "mblog" not in card:
+            continue
+        mblog = card["mblog"]
+        if not isinstance(mblog, dict) or not timeline_post_id(mblog):
+            raise ValueError("微博列表中有记录缺少有效 ID。")
+        result.append(mblog)
     return result

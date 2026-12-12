@@ -1,60 +1,44 @@
-# Security Model
+# Security model
 
-## Network
+## What leaves the computer
 
-Weibo Text Archiver uses the Python standard-library HTTPS stack and the system default TLS certificate verification.
+| Action | Destination | Data sent |
+| --- | --- | --- |
+| Sign in and fetch a timeline | Weibo and Sina over HTTPS | QR login requests, session credentials, account and post identifiers |
+| Download images | `wx<digits>.sinaimg.cn` over HTTPS | Image requests with a fixed Weibo Referer and no login credentials |
+| Check for updates | GitHub’s public latest-release API | One unauthenticated request per launch with no Weibo account or archive data |
 
-Project code must not use:
+TLS certificate verification stays enabled. The text and QR login clients allow redirects only to HTTPS hosts under `weibo.cn`, `weibo.com`, and `sina.com.cn` on the default port. The image client rejects redirects, uses no cookie jar, and checks download size, signature, and MIME type.
 
-```python
-verify=False
-ssl._create_unverified_context()
-```
+The app uses no browser automation or telemetry. A failed update check is silent. The app never downloads or installs updates automatically. AI export runs locally without calling a model.
 
-Certificate verification failures stop the task rather than falling back to an insecure connection.
+## Login and diagnostics
 
-### Independent image backup
+Windows DPAPI protects `%LOCALAPPDATA%\WeiboTextExporter\credential.dat` for the current Windows user. Software running as that user may still access the login. Keep credential files private.
 
-Image metadata discovery uses authenticated Weibo timeline requests to `m.weibo.cn`. Actual image GETs use a separate credential-free HTTPS client restricted to `wx<digits>.sinaimg.cn`, with the fixed Referer `https://m.weibo.cn/`. They receive no Weibo Cookie, saved credential or Authorization header; this client has no CookieJar and rejects redirects. TLS verification stays enabled. Downloads are sequential and validate bounded size, image signatures and MIME consistency before atomic local commit.
+The app verifies a protected copy before retiring a legacy plaintext `cookie.txt`. It preserves the original if migration fails. Source runs outside Windows use plaintext storage.
 
-Images and the separate schema-1 image manifest remain local. The manifest records source identity, relative local files, integrity facts and download results, but does not persist remote image URLs, cookies, request headers or post text. These local files can still contain personal information and image metadata and should be protected accordingly. Valid existing files are checked before reuse; cancellation does not delete previously saved images. Image results do not alter text archive integrity.
+Diagnostics redact known cookie fields such as `SUB`, `SUBP`, and `SSOLoginState`, CSRF values, and token-like query parameters. Review `last_error.txt` for personal data before sharing.
 
-The application uses no browser automation and sends no telemetry. Image backup does not broaden the existing public GitHub update check described below.
+## Local data
 
-## Credentials and diagnostics
+Clearing the login leaves preferences, caches, images, and exported files in place. DPAPI protection for the login does **not** encrypt these files.
 
-Diagnostic logs and `last_error.txt` redact known credential fields, including:
+| File | Contents |
+| --- | --- |
+| `settings.json` | Output folder, range, selected formats, visibility settings, and custom filter keywords. The app has no saved target UID or cookie field here. |
+| `v7_cache/<uid>/last_success.json` | One normalized snapshot per account, including text, previews, visibility, timestamps, and locations |
+| Markdown, portable JSON, and HTML | Profile and post content, which may include personal information. JSON and HTML include all records in the snapshot. |
+| `WeiboImages_<UID>/` | Image files with possible embedded metadata, plus a manifest of local paths, content hashes, and results |
 
-- `SUB`
-- `SUBP`
-- `SSOLoginState`
-- CSRF headers and tokens
-- alternate or token-like query values
+The cache and settings live under `%LOCALAPPDATA%\WeiboTextExporter`. A regular fetch replaces the snapshot for that UID. Starting with v0.10.0, trials preserve an existing snapshot. In v0.9.0 they replace it.
 
-On Windows, the application protects the saved Weibo login state with Windows DPAPI scoped to the current Windows user and stores the protected binary at:
+Use **离线缓存…** to open a cache or portable JSON file explicitly. Both formats have a 128 MiB limit. The reader requires schema 5, a fetch range, a termination reason, valid timestamp provenance, and unique top-level post IDs. Only readable snapshots appear in the table. Open a JSON file directly to see validation errors.
 
-```text
-%LOCALAPPDATA%\WeiboTextExporter\credential.dat
-```
+Visibility filters apply to top-level posts. The AI preset defaults to public posts. Custom export includes all audiences unless its own visibility filter is enabled. A public repost can include quoted source text whose audience is unknown. Check that text before sharing. Labels reflect fetch-time information. Filtering Markdown leaves the underlying snapshot intact.
 
-Existing plaintext `cookie.txt` credentials are migrated only after the protected credential has been atomically written, decrypted again, and validated. Failed migration leaves the legacy credential intact. Source execution on non-Windows systems retains the local plaintext file as a compatibility fallback without adding keyring dependencies.
+The JSON writer omits request headers, cookies, media download URLs, and acquisition diagnostics. The offline HTML viewer escapes profile text and embedded JSON and uses local image links. It reads a matching schema 1 manifest without changing it, and rejects absolute paths and paths that resolve outside the selected image directory. Keep the images with the viewer when moving an archive.
 
-DPAPI protects against casual plaintext disclosure and access from other Windows user contexts. It does not protect credentials from malicious software already running as the same Windows user. Users should never share either protected or legacy credential files.
+## Permissions
 
-"Clear login information" removes saved login/session material only. It does not erase normalized archive caches or previously exported Markdown files.
-
-## Local archive privacy
-
-`v7_cache/<uid>/last_success.json` is a normalized local archive. Version 5 adds the author's check-in place name as a separate field. Version 4 adds explicit `platform_tombstone` unavailable-content semantics. Version 3 adds fetch-time visibility state and intentionally retained `type`/`list_id`/valid-string `list_idstr` provenance, but must not be assumed to understand the version 4 tombstone reason. Version 2 stores source timestamp provenance, known UTC offsets, and optional author UIDs but has no visibility fact, so it must not be interpreted as a visibility-aware archive. Version 1 cannot recover the source offset or author UID. The application currently writes this cache but does not restore archives from it. It does not contain cookies, request headers, media URLs, full queries, response bodies, or long-text attempt diagnostics.
-
-It does contain post text and any explicitly marked timeline preview, so it remains personal archive data and should be protected like the exported Markdown files. Unversioned legacy cache files must not be silently treated as a trusted archive source.
-
-Visibility filtering operates only on records already returned to the current authenticated session. It does not enumerate inaccessible posts, infer hidden counts, or issue per-post visibility requests.
-
-## Privileges
-
-The application does not require administrator privileges, install a service, modify the firewall, or write to system directories.
-
-## Telemetry and update check
-
-The application includes no telemetry or usage-statistics upload. Once per launch, it performs one lightweight unauthenticated request to the public GitHub latest-release endpoint to compare strict stable version numbers. The request does not include a Weibo UID, Cookie, saved credential, archive text, exported content, or export settings. Failure is silent and does not affect normal use. The application does not automatically download, install, or self-update.
+The application runs without administrator privileges. It installs no service and makes no firewall changes.

@@ -1,18 +1,18 @@
 from __future__ import annotations
 
-import os
-import tempfile
 from collections.abc import Callable
+from dataclasses import replace
+from itertools import groupby
 from pathlib import Path
 
 from . import markdown_v5 as md
 from .ai_format import (
-    _default_offset,
     estimate_tokens,
     part_period,
     render_ai_markdown,
     split_archive_for_parts,
 )
+from .archive_time import archive_offset
 from .export_options import (
     DateFormat,
     ExportLayout,
@@ -20,6 +20,7 @@ from .export_options import (
     options_provenance,
 )
 from .models import Archive, ContentState, Post, RangeMode
+from .storage import range_filename_label, write_new_text
 
 
 # WEIBO_AI_1 stays renderable for comparison; new exports use WEIBO_AI_2.
@@ -31,10 +32,6 @@ _ALLOWED_FILENAME_SUFFIXES = {
     "自定义_完整",
     "自定义_AI分析",
 }
-
-# Upper bound for the "_2", "_3", ... collision suffixes tried before giving up.
-_MAX_COLLISION_SUFFIX = 50
-
 
 def _post_to_legacy(post: Post) -> dict:
     when = (
@@ -99,20 +96,6 @@ def archive_to_legacy_data(archive: Archive) -> dict:
 
 def _termination_label(archive: Archive) -> str:
     return archive.report.termination.label()
-
-
-def _range_filename_label(archive: Archive) -> str:
-    r = archive.fetch_range
-    if r.mode is RangeMode.ALL:
-        end = archive.report.newest_reached or archive.fetched_at
-        return f"全量快照_截至{end:%Y%m%d}"
-    if r.mode is RangeMode.TRIAL:
-        return f"测试导出{r.limit or 20}条"
-    if r.mode is RangeMode.RECENT:
-        return f"近{r.limit or len(archive.posts)}条"
-    if r.mode is RangeMode.SINCE and r.since:
-        return f"{r.since:%Y%m%d}起"
-    return "自定义范围"
 
 
 def _inject_full_provenance(
@@ -285,45 +268,25 @@ def render_legacy_markdown(archive: Archive) -> tuple[str, str]:
     )
 
 
-def _atomic_write_text(
-    final_path: Path,
-    text: str,
-    before_commit: Callable[[], None] | None = None,
-) -> Path:
-    """Atomically commit to the first available collision-safe final path."""
-    fd, temp_name = tempfile.mkstemp(
-        prefix=".weibo-export-",
-        suffix=".tmp",
-        dir=str(final_path.parent),
+def render_ai_export(
+    archive: Archive,
+    options: ExportOptions,
+    *,
+    selection_notice: str | None,
+    visibility_scope: str,
+    unknown_visibility_excluded_count: int,
+    source_body_limit: int | None = None,
+    default_offset: str | None = None,
+    extra=(),
+):
+    """Use identical provenance for previews, normal exports and smaller copies."""
+    provenance = _ai2_provenance_lines(
+        archive, options, selection_notice, visibility_scope, unknown_visibility_excluded_count,
     )
-    os.close(fd)
-    temp_path = Path(temp_name)
-    try:
-        with temp_path.open("w", encoding="utf-8", newline="\n") as handle:
-            handle.write(text)
-            handle.flush()
-            os.fsync(handle.fileno())
-        if before_commit is not None:
-            before_commit()
-        candidate = final_path
-        for index in range(2, _MAX_COLLISION_SUFFIX + 2):
-            try:
-                if os.name == "nt":
-                    temp_path.rename(candidate)
-                else:
-                    os.link(temp_path, candidate)
-                    temp_path.unlink()
-                return candidate
-            except FileExistsError:
-                candidate = final_path.with_name(
-                    f"{final_path.stem}_{index}{final_path.suffix}"
-                )
-        raise RuntimeError(
-            f"无法为导出文件找到可用名称（已尝试 {final_path.name} 至 "
-            f"{final_path.stem}_{_MAX_COLLISION_SUFFIX}{final_path.suffix}）。"
-        )
-    finally:
-        temp_path.unlink(missing_ok=True)
+    return render_ai_markdown(
+        archive, options, provenance_lines=[*provenance, *extra],
+        source_body_limit=source_body_limit, default_offset=default_offset,
+    )
 
 
 def export_markdown(
@@ -361,16 +324,10 @@ def export_markdown(
         )
         count = renderer_stats["count"]
     else:
-        text, username, renderer_stats = render_ai_markdown(
-            archive,
-            options,
-            provenance_lines=_ai2_provenance_lines(
-                archive,
-                options,
-                selection_notice,
-                visibility_scope or "UNFILTERED",
-                unknown_visibility_excluded_count,
-            ),
+        text, username, renderer_stats = render_ai_export(
+            archive, options, selection_notice=selection_notice,
+            visibility_scope=visibility_scope or "UNFILTERED",
+            unknown_visibility_excluded_count=unknown_visibility_excluded_count,
         )
         count = renderer_stats["count"]
 
@@ -399,10 +356,10 @@ def export_markdown(
 
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_name = md.safe_filename(username)
-    range_label = _range_filename_label(archive)
+    range_label = range_filename_label(archive)
 
     desired_path = output_dir / f"{safe_name}_{uid}_{range_label}_{filename_suffix}.md"
-    output_path = _atomic_write_text(desired_path, text, before_commit)
+    output_path = write_new_text(desired_path, text, before_commit)
 
     stats = dict(renderer_stats)
     stats.update(
@@ -443,71 +400,66 @@ def export_ai_variant(
 
     if source_body_limit is not None and source_body_limit < 0:
         raise ValueError("source_body_limit must not be negative")
-    default_offset = _default_offset(archive.posts)
-
-    render_cache: dict[tuple[tuple[int, ...], tuple[str, ...]], tuple[str, dict, dict]] = {}
+    default_offset = archive_offset(archive.posts)
 
     def render_part(part, extra=()):
         if before_commit is not None:
             before_commit()
-        extra_tuple = tuple(extra)
-        cache_key = (tuple(id(post) for post in part.posts), extra_tuple)
-        cached = render_cache.get(cache_key)
-        if cached is not None:
-            cached_text, cached_meta, cached_stats = cached
-            return cached_text, cached_meta, dict(cached_stats)
-        provenance = _ai2_provenance_lines(
-            part, options, selection_notice, visibility_scope or "UNFILTERED",
-            unknown_visibility_excluded_count,
+        return render_ai_export(
+            part, options, selection_notice=selection_notice,
+            visibility_scope=visibility_scope or "UNFILTERED",
+            unknown_visibility_excluded_count=unknown_visibility_excluded_count,
+            source_body_limit=source_body_limit, default_offset=default_offset, extra=extra,
         )
-        rendered = render_ai_markdown(
-            part, options, provenance_lines=[*provenance, *extra_tuple],
-            source_body_limit=source_body_limit, default_offset=default_offset,
-        )
-        render_cache[cache_key] = (rendered[0], rendered[1], dict(rendered[2]))
-        return rendered
+
+    # Planning visits overlapping ranges. Retain lengths, not copies of their bodies.
+    lengths: dict[tuple[int, ...], int] = {}
+    single = None
+
+    def measure(part):
+        nonlocal single
+        key = tuple(map(id, part.posts))
+        if key not in lengths:
+            rendered = render_part(part)
+            lengths[key] = len(rendered[0])
+            if len(part.posts) == len(archive.posts) and lengths[key] <= max_part_chars:
+                single = rendered
+        return lengths[key]
 
     parts = (
         split_archive_for_parts(
             archive, max_part_chars, source_body_limit, default_offset=default_offset,
-            measure=lambda part: len(render_part(part)[0]),
+            measure=measure,
         )
         if max_part_chars is not None else [archive]
     )
 
-    def part_headers():
-        if len(parts) == 1:
-            return [()]
-        part_list = "; ".join(
-            f"{index}) {part_period(part, default_offset)} ({len(part.posts)} records)"
-            for index, part in enumerate(parts, 1)
+    def part_header(index, total, count, period):
+        # A directory of every part in every file can consume the entire budget.
+        return (
+            f"PART {index}/{total}: {count} records in this part, "
+            f"{len(archive.posts)} across all parts; W numbers and statistics cover "
+            "this part only.",
+            "PERIOD: " + period,
         )
-        return [
-            (
-                f"PART {index}/{len(parts)}: {len(part.posts)} records in this part, "
-                f"{len(archive.posts)} across all parts; W numbers and statistics cover "
-                "this part only.",
-                "PARTS: " + part_list,
-            )
-            for index, part in enumerate(parts, 1)
-        ]
 
-    # Final part metadata also takes space. Refine until each rendered file fits,
-    # except an indivisible single record with its required header. Nothing is written yet.
-    while True:
-        headers = part_headers()
+    if len(parts) > 1:
+        # Reserve the widest possible header. Repack adjacent pieces of the same
+        # month together so a displaced record need not occupy a file of its own.
+        n = len(archive.posts)
+        widest = part_header(n, n, n, "YYYY-MM~YYYY-MM")
+        header_chars = sum(len(line) + 1 for line in widest)
         refined = []
-        for part, extra in zip(parts, headers):
-            if (max_part_chars is not None and len(part.posts) > 1
-                    and len(render_part(part, extra)[0]) > max_part_chars):
-                refined.extend(split_archive_for_parts(
-                    part, max_part_chars, source_body_limit, default_offset=default_offset,
-                    measure=lambda candidate: len(render_part(candidate, extra)[0]),
-                ))
-            else:
-                refined.append(part)
-        if len(refined) == len(parts):
-            break
+        for _, group in groupby(parts, key=lambda part: part_period(part, default_offset)):
+            pieces = list(group)
+            if all(len(p.posts) == 1 or measure(p) + header_chars <= max_part_chars for p in pieces):
+                refined.extend(pieces)
+                continue
+            block = replace(archive, posts=tuple(post for p in pieces for post in p.posts))
+            refined.extend(split_archive_for_parts(
+                block, max_part_chars, source_body_limit, default_offset=default_offset,
+                measure=lambda candidate: measure(candidate) + header_chars,
+            ))
         parts = refined
     if source_body_limit is None:
         variant = ""
@@ -517,13 +469,15 @@ def export_ai_variant(
         variant = f"_原文前{source_body_limit}字"
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_name = md.safe_filename(md.normalize_text(archive.profile.screen_name) or archive.profile.id)
-    range_label = _range_filename_label(archive)
+    range_label = range_filename_label(archive)
     results = []
-    for index, (part, extra) in enumerate(zip(parts, headers), 1):
+    for index, part in enumerate(parts, 1):
         part_label = ""
+        extra = ()
         if len(parts) > 1:
             part_label = f"_第{index}卷共{len(parts)}卷"
-        text, _, stats = render_part(part, extra)
+            extra = part_header(index, len(parts), len(part.posts), part_period(part, default_offset))
+        text, _, stats = single if single is not None else render_part(part, extra)
         if max_part_chars is not None and len(text) > max_part_chars:
             if len(part.posts) > 1:
                 raise RuntimeError("分卷大小校验失败。")
@@ -537,7 +491,7 @@ def export_ai_variant(
             f"{safe_name}_{archive.profile.id}_{range_label}_"
             f"{filename_suffix}{variant}{part_label}.md"
         )
-        path = _atomic_write_text(desired, text, before_commit)
+        path = write_new_text(desired, text, before_commit)
         stats.update(
             {
                 "output_bytes": path.stat().st_size,

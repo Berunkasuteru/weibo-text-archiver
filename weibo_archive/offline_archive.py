@@ -6,15 +6,14 @@ import json
 import os
 import re
 from collections.abc import Callable
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from urllib.parse import quote
 
 from . import markdown_v5 as md
 from . import paths
-from .ai_format import _calendar_time, _default_offset
-from .exporter import _atomic_write_text, _range_filename_label
+from .archive_time import archive_offset, calendar_time, post_id_key
 from .image_manifest import MAX_MANIFEST_BYTES
 from .models import (
     Archive,
@@ -33,10 +32,15 @@ from .models import (
     VisibilityState,
     normalize_optional_uid,
 )
-from .storage import SCHEMA_VERSION, _json_default
+from .storage import (
+    MAX_ARCHIVE_JSON_BYTES,
+    SCHEMA_VERSION,
+    range_filename_label,
+    write_new_text,
+    write_portable_archive,
+)
 
 
-MAX_ARCHIVE_JSON_BYTES = 128 * 1024 * 1024
 _DEFAULT_ALLOWED_BUNDLE_SUFFIXES = {"结构化备份", "图文浏览版"}
 
 
@@ -53,6 +57,22 @@ class CachedArchiveInfo:
     fetched_at: datetime
     fetch_range_label: str
     termination_label: str
+    incomplete_records: int
+    incremental_since: date
+
+    @classmethod
+    def from_archive(cls, path: Path, archive: Archive) -> CachedArchiveInfo:
+        return cls(
+            uid=archive.profile.id,
+            screen_name=archive.profile.screen_name,
+            path=path,
+            post_count=len(archive.posts),
+            fetched_at=archive.fetched_at,
+            fetch_range_label=archive.fetch_range.label(),
+            termination_label=archive.report.termination.label(),
+            incomplete_records=archive.integrity.incomplete_records,
+            incremental_since=incremental_since_date(archive),
+        )
 
 
 def _parse_iso_datetime(value: object, field_name: str) -> datetime:
@@ -88,12 +108,15 @@ def _parse_optional_iso_date(value: object, field_name: str) -> date | None:
 
 
 def _opt_int(value: object) -> int | None:
-    if value is None or isinstance(value, bool):
+    if value is None:
         return None
-    if isinstance(value, int):
+    if type(value) is int:
         return value
-    if isinstance(value, str) and value.strip().lstrip("-").isdigit():
-        return int(value.strip())
+    if isinstance(value, str) and value.strip().removeprefix("-").isdecimal():
+        try:
+            return int(value)
+        except ValueError as exc:
+            raise OfflineArchiveError("缓存中的整数过长。") from exc
     raise OfflineArchiveError(f"期望整数字段，实际为 {value!r}")
 
 
@@ -118,7 +141,7 @@ def _load_profile(raw: object) -> UserProfile:
     if not isinstance(raw, dict):
         raise OfflineArchiveError("缓存文件缺少 profile 对象。")
     uid = _str_or_empty(raw.get("id")).strip()
-    if not uid or not uid.isdigit():
+    if not uid.isascii() or not uid.isdigit():
         raise OfflineArchiveError("缓存 profile.id 缺失或不是有效数字 UID。")
     screen_name = _str_or_empty(raw.get("screen_name")).strip() or uid
     return UserProfile(
@@ -168,32 +191,11 @@ def _load_post(raw: object, *, index_hint: str) -> Post:
     if not post_id:
         raise OfflineArchiveError(f"缓存第 {index_hint} 条记录缺少 id。")
 
-    prov_raw = raw.get("created_at_provenance", TimestampProvenance.UNKNOWN.value)
-    try:
-        provenance = TimestampProvenance(prov_raw)
-    except ValueError as exc:
-        raise OfflineArchiveError(
-            f"缓存第 {index_hint} 条记录时间戳来源无效：{prov_raw!r}"
-        ) from exc
-
     created_at = _parse_optional_iso_datetime(
         raw.get("created_at"), f"posts[{index_hint}].created_at"
     )
-    if provenance is TimestampProvenance.UNKNOWN:
-        created_at = None
-    elif created_at is None:
-        raise OfflineArchiveError(
-            f"缓存第 {index_hint} 条记录缺少非未知时间戳。"
-        )
-    elif provenance is TimestampProvenance.SOURCE_OFFSET:
-        if created_at.utcoffset() is None:
-            raise OfflineArchiveError(
-                f"缓存第 {index_hint} 条记录 SOURCE_OFFSET 缺少时区偏移。"
-            )
-    elif created_at.utcoffset() is not None:
-        created_at = created_at.replace(tzinfo=None)
 
-    eng_raw = raw.get("engagement") or {}
+    eng_raw = raw.get("engagement", {})
     if not isinstance(eng_raw, dict):
         raise OfflineArchiveError(f"缓存第 {index_hint} 条 engagement 格式无效。")
     engagement = Engagement(
@@ -202,41 +204,16 @@ def _load_post(raw: object, *, index_hint: str) -> Post:
         likes=_opt_int(eng_raw.get("likes")),
     )
 
-    media_raw = raw.get("media") or {}
+    media_raw = raw.get("media", {})
     if not isinstance(media_raw, dict):
         raise OfflineArchiveError(f"缓存第 {index_hint} 条 media 格式无效。")
     media = MediaInfo(
         images=_int_or_zero(media_raw.get("images")),
         videos=_int_or_zero(media_raw.get("videos")),
-        article=bool(media_raw.get("article", False)),
+        article=_opt_bool(media_raw.get("article")) or False,
     )
 
-    state_raw = raw.get("content_state", ContentState.COMPLETE.value)
-    try:
-        content_state = ContentState(state_raw)
-    except ValueError as exc:
-        raise OfflineArchiveError(
-            f"缓存第 {index_hint} 条 content_state 无效：{state_raw!r}"
-        ) from exc
-
-    text = raw.get("text")
-    text_preview = raw.get("text_preview")
-    incomplete_reason_raw = raw.get("incomplete_reason")
-    incomplete_reason: IncompleteReason | None = None
-    if content_state is ContentState.COMPLETE:
-        text = "" if text is None else str(text)
-        text_preview = None
-    else:
-        text = None
-        if text_preview is not None and not isinstance(text_preview, str):
-            text_preview = str(text_preview)
-        try:
-            incomplete_reason = IncompleteReason(incomplete_reason_raw)
-        except ValueError as exc:
-            raise OfflineArchiveError(
-                f"缓存第 {index_hint} 条不完整记录缺少有效 incomplete_reason。"
-            ) from exc
-
+    reason = raw.get("incomplete_reason")
     retweet_raw = raw.get("retweet")
     retweet = (
         _load_post(retweet_raw, index_hint=f"{index_hint}.retweet")
@@ -249,8 +226,8 @@ def _load_post(raw: object, *, index_hint: str) -> Post:
             id=post_id,
             bid=_str_or_empty(raw.get("bid")),
             created_at=created_at,
-            created_at_provenance=provenance,
-            text=text,
+            created_at_provenance=TimestampProvenance(raw.get("created_at_provenance")),
+            text=raw.get("text"),
             source=_str_or_empty(raw.get("source")),
             location=_str_or_empty(raw.get("location")),
             author=_str_or_empty(raw.get("author")),
@@ -258,11 +235,11 @@ def _load_post(raw: object, *, index_hint: str) -> Post:
             engagement=engagement,
             media=media,
             retweet=retweet,
-            edited=bool(raw.get("edited", False)),
+            edited=_opt_bool(raw.get("edited")) or False,
             edit_count=_int_or_zero(raw.get("edit_count", 0)),
-            content_state=content_state,
-            text_preview=text_preview,
-            incomplete_reason=incomplete_reason,
+            content_state=ContentState(raw.get("content_state")),
+            text_preview=raw.get("text_preview"),
+            incomplete_reason=IncompleteReason(reason) if reason is not None else None,
             visibility=_load_visibility(raw.get("visibility")),
             checkin=_str_or_empty(raw.get("checkin")),
         )
@@ -276,23 +253,25 @@ def _load_fetch_range(raw: object) -> FetchRange:
     if not isinstance(raw, dict):
         raise OfflineArchiveError("缓存文件缺少 fetch_range 对象。")
     try:
-        mode = RangeMode(raw.get("mode", RangeMode.ALL.value))
+        mode = RangeMode(raw.get("mode"))
     except ValueError as exc:
         raise OfflineArchiveError(
             f"缓存 fetch_range.mode 无效：{raw.get('mode')!r}"
         ) from exc
-    return FetchRange(
-        mode=mode,
-        limit=_opt_int(raw.get("limit")),
-        since=_parse_optional_iso_date(raw.get("since"), "fetch_range.since"),
-    )
+    limit = _opt_int(raw.get("limit"))
+    since = _parse_optional_iso_date(raw.get("since"), "fetch_range.since")
+    if mode in (RangeMode.TRIAL, RangeMode.RECENT) and (limit is None or limit < 0):
+        raise OfflineArchiveError("缓存 fetch_range.limit 缺失或无效。")
+    if mode is RangeMode.SINCE and since is None:
+        raise OfflineArchiveError("缓存 fetch_range.since 缺少起始日期。")
+    return FetchRange(mode=mode, limit=limit, since=since)
 
 
 def _load_fetch_report(raw: object) -> FetchReport:
     if not isinstance(raw, dict):
         raise OfflineArchiveError("缓存文件缺少 report 对象。")
     try:
-        termination = Termination(raw.get("termination", Termination.NATURAL.value))
+        termination = Termination(raw.get("termination"))
     except ValueError as exc:
         raise OfflineArchiveError(
             f"缓存 report.termination 无效：{raw.get('termination')!r}"
@@ -323,9 +302,9 @@ def load_normalized_archive_file(path: Path) -> Archive:
     if size > MAX_ARCHIVE_JSON_BYTES:
         raise OfflineArchiveError("缓存文件体积超出安全上限，已拒绝读取。")
     try:
-        raw_text = candidate.read_text(encoding="utf-8")
-        payload = json.loads(raw_text)
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        with candidate.open(encoding="utf-8") as source:
+            payload = json.load(source)
+    except (OSError, ValueError, RecursionError) as exc:
         raise OfflineArchiveError(f"无法解析缓存 JSON：{exc}") from exc
 
     if not isinstance(payload, dict):
@@ -344,6 +323,8 @@ def load_normalized_archive_file(path: Path) -> Archive:
         _load_post(item, index_hint=str(idx))
         for idx, item in enumerate(posts_raw)
     )
+    if len({post.id for post in posts}) != len(posts):
+        raise OfflineArchiveError("快照包含重复的微博 ID，无法可靠合并或生成引用。")
     fetch_range = _load_fetch_range(payload.get("fetch_range"))
     report = _load_fetch_report(payload.get("report"))
     fetched_at = _parse_iso_datetime(payload.get("fetched_at"), "fetched_at")
@@ -362,38 +343,29 @@ def _sortable_timestamp(dt: datetime) -> float:
     return dt.timestamp()
 
 
-def list_cached_archives(cache_dir: Path | None = None) -> list[CachedArchiveInfo]:
+def list_cached_archives(
+    cache_dir: Path | None = None, *, check_cancelled: Callable[[], None] | None = None,
+) -> list[CachedArchiveInfo]:
     """List readable Schema-5 last_success.json snapshots newest first."""
     base_dir = Path(cache_dir) if cache_dir is not None else paths.CACHE_DIR
     if not base_dir.is_dir():
         return []
     entries: list[CachedArchiveInfo] = []
-    try:
-        children = sorted(base_dir.iterdir(), key=lambda item: item.name)
-    except OSError:
-        return []
-
-    for folder in children:
+    for folder in base_dir.iterdir():
+        if check_cancelled:
+            check_cancelled()
         if not folder.is_dir():
             continue
         cache_path = folder / "last_success.json"
         if not cache_path.is_file():
             continue
         try:
-            archive = load_normalized_archive_file(cache_path)
+            entry = CachedArchiveInfo.from_archive(
+                cache_path, load_normalized_archive_file(cache_path)
+            )
         except OfflineArchiveError:
             continue
-        entries.append(
-            CachedArchiveInfo(
-                uid=archive.profile.id,
-                screen_name=archive.profile.screen_name,
-                path=cache_path,
-                post_count=len(archive.posts),
-                fetched_at=archive.fetched_at,
-                fetch_range_label=archive.fetch_range.label(),
-                termination_label=archive.report.termination.label(),
-            )
-        )
+        entries.append(entry)
     entries.sort(
         key=lambda item: (_sortable_timestamp(item.fetched_at), item.uid),
         reverse=True,
@@ -405,10 +377,10 @@ def incremental_since_date(archive: Archive, *, overlap_days: int = 1) -> date:
     """Compute a conservative incremental start date with 1-day boundary overlap."""
     if overlap_days < 0:
         raise ValueError("overlap_days 不能为负数。")
-    offset = _default_offset(archive.posts)
+    offset = archive_offset(archive.posts)
     newest_date: date | None = None
     for post in archive.posts:
-        cal = _calendar_time(post, offset)
+        cal = calendar_time(post, offset)
         if cal is not None:
             post_date = cal.date()
             if newest_date is None or post_date > newest_date:
@@ -419,11 +391,9 @@ def incremental_since_date(archive: Archive, *, overlap_days: int = 1) -> date:
     return newest_date - timedelta(days=overlap_days)
 
 
-def _post_sort_key(post: Post, default_offset) -> tuple[int, float, int, str]:
-    cal = _calendar_time(post, default_offset)
-    ts = cal.timestamp() if cal is not None else float("-inf")
-    numeric_id = int(post.id) if post.id.isdigit() else -1
-    return (1 if cal is not None else 0, ts, numeric_id, post.id)
+def _post_sort_key(post: Post, default_offset: str) -> tuple:
+    cal = calendar_time(post, default_offset)
+    return cal is not None, cal or datetime.min, post_id_key(post)
 
 
 def _merge_profile(existing: UserProfile, delta: UserProfile) -> UserProfile:
@@ -459,6 +429,26 @@ def _merge_profile(existing: UserProfile, delta: UserProfile) -> UserProfile:
     )
 
 
+def _merge_post(previous: Post, current: Post) -> Post:
+    """Preserve captured bodies independently for the comment and its source."""
+    old_source, source = previous.retweet, current.retweet
+    if old_source is not None and source is not None and old_source.id == source.id:
+        current = replace(current, retweet=_merge_post(old_source, source))
+    if current.content_state is ContentState.COMPLETE or previous.content_state is ContentState.INCOMPLETE:
+        return current
+    if current.incomplete_reason is IncompleteReason.PLATFORM_TOMBSTONE:
+        # The notice has no author metadata to attribute the earlier text to.
+        return previous
+    visibility = current.visibility
+    if previous.visibility.state not in (VisibilityState.PUBLIC, visibility.state):
+        # A new audience for a preview cannot authorize sharing an older restricted body.
+        visibility = replace(visibility, state=VisibilityState.UNKNOWN)
+    return replace(
+        current, text=previous.text, content_state=ContentState.COMPLETE,
+        text_preview=None, incomplete_reason=None, visibility=visibility,
+    )
+
+
 def merge_incremental_archives(existing: Archive, delta: Archive) -> Archive:
     """Merge a newer incremental Archive into an existing Schema-5 Archive for the same UID."""
     if existing.profile.id != delta.profile.id:
@@ -466,22 +456,13 @@ def merge_incremental_archives(existing: Archive, delta: Archive) -> Archive:
             f"无法合并不同账号的缓存：{existing.profile.id} vs {delta.profile.id}"
         )
 
-    by_id: dict[str, Post] = {}
-    for post in existing.posts:
-        by_id[post.id] = post
+    by_id = {post.id: post for post in existing.posts}
     for post in delta.posts:
         previous = by_id.get(post.id)
-        if (
-            previous is not None
-            and previous.content_state is ContentState.COMPLETE
-            and post.content_state is ContentState.INCOMPLETE
-        ):
-            # Keep previously captured complete text if a refreshed fetch sees degradation.
-            continue
-        by_id[post.id] = post
+        by_id[post.id] = _merge_post(previous, post) if previous is not None else post
 
     merged_values = list(by_id.values())
-    default_offset = _default_offset(merged_values)
+    default_offset = archive_offset(merged_values)
     merged_posts = tuple(
         sorted(
             merged_values,
@@ -556,21 +537,13 @@ def export_portable_json(
         filename_suffix = "结构化备份"
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_name = md.safe_filename(archive.profile.screen_name)
-    range_label = _range_filename_label(archive)
+    range_label = range_filename_label(archive)
     desired_path = output_dir / f"{safe_name}_{archive.profile.id}_{range_label}_{filename_suffix}.json"
-    payload = {
-        "format": "weibo-archive-portable-json",
-        "schema_version": SCHEMA_VERSION,
-        "exported_at": datetime.now().astimezone().isoformat(),
-        **asdict(archive),
-        "integrity": asdict(archive.integrity),
-    }
-    text = json.dumps(payload, ensure_ascii=False, indent=2, default=_json_default) + "\n"
-    output_path = _atomic_write_text(desired_path, text, before_commit)
+    output_path, chars = write_portable_archive(archive, desired_path, before_commit)
     return output_path, {
         "count": len(archive.posts),
         "output_bytes": output_path.stat().st_size,
-        "output_chars": len(text),
+        "output_chars": chars,
         "layout": "json",
     }
 
@@ -698,7 +671,7 @@ def _serialize_post_for_html(
     default_offset,
     image_map: dict[tuple[str, str, str], list[dict]],
 ) -> dict:
-    cal = _calendar_time(post, default_offset)
+    cal = calendar_time(post, default_offset)
     if post.created_at_provenance is TimestampProvenance.UNKNOWN or post.created_at is None:
         time_display = "时间未知"
     elif post.created_at_provenance is TimestampProvenance.RELATIVE_UNVERIFIED:
@@ -1141,10 +1114,10 @@ def export_offline_html(
         filename_suffix = "图文浏览版"
     output_dir.mkdir(parents=True, exist_ok=True)
     safe_name = md.safe_filename(archive.profile.screen_name)
-    range_label = _range_filename_label(archive)
+    range_label = range_filename_label(archive)
     desired_path = output_dir / f"{safe_name}_{archive.profile.id}_{range_label}_{filename_suffix}.html"
 
-    default_offset = _default_offset(archive.posts)
+    default_offset = archive_offset(archive.posts)
     image_map = collect_manifest_image_map(archive, output_dir, image_root=image_root)
     serialized_posts = [
         _serialize_post_for_html(
@@ -1194,7 +1167,7 @@ def export_offline_html(
             _safe_json_for_script_tag({"posts": serialized_posts}),
         )
     )
-    output_path = _atomic_write_text(desired_path, html_text, before_commit)
+    output_path = write_new_text(desired_path, html_text, before_commit)
     return output_path, {
         "count": len(archive.posts),
         "linked_images": linked_images,

@@ -323,7 +323,7 @@ class TkTests(unittest.TestCase):
 
     def test_open_folder_only_explicit_local_action(self):
         self.win.controller.runner = lambda r,e,p: outcome()
-        with patch.object(app_module, "launch_with_system", return_value=(True, "")) as launch:
+        with patch.object(ui, "launch_with_system", return_value=(True, "")) as launch:
             self.win.start(); self.pump(); launch.assert_not_called()
             self.win.open_btn.invoke()
             launch.assert_called_once_with(Path(self.tmp.name).resolve() / "WeiboImages_123456")

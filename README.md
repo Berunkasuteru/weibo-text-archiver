@@ -1,77 +1,62 @@
 # Weibo Text Archiver
 
-A local-first Windows desktop utility for exporting personal or accessible Weibo timelines into verifiable Markdown archives, with an optional independent image backup tool.
+A local-first Windows desktop utility for saving Weibo timelines as Markdown, searchable HTML, or JSON. Fetch once, choose several outputs, and reopen the snapshot offline. Image backup runs separately.
 
-It runs entirely on your machine without browser automation, cloud relays, or built-in LLMs.
+**[Download for Windows](https://github.com/Berunkasuteru/weibo-text-archiver/releases/latest)** · [Changelog](CHANGELOG.md) · [Privacy and security](docs/SECURITY.md)
 
-## Highlights
+## First export
 
-- **Single-Fetch Multi-Output** — Generate a **Full Archive**, **AI Analysis Edition (`WEIBO_AI_2`)**, and **Custom Export** in a single network pass from the same normalized snapshot.
-- **Account Detection & Vanity Profile Links** — One-click **填入我的账号** detects the signed-in UID and nickname, and exports also accept `/n/<nickname>`, `/p/100505<uid>`, and custom Weibo profile URLs while keeping single-post links guarded.
-- **Offline Cache & Incremental Sync (`离线缓存…`)** — Re-export Markdown or budget-split AI volumes directly from saved Schema-5 `last_success.json` caches without re-fetching, or run overlapping incremental updates merged by post ID.
-- **Portable JSON & Image-Linked HTML Viewer** — Export structured JSON backups and offline HTML archives (`*_图文浏览版.html`) with local search, filtering, lightbox zoom, and read-only matching against downloaded `WeiboImages_<UID>/manifest.json` images.
-- **Fail-Closed Text Integrity** — Hydrates truncated long posts (`isLongText`) and nested reposts. When full text cannot be obtained due to confirmed permission boundaries or platform tombstones, records are explicitly marked (`PREVIEW_ONLY`, `INCOMPLETE`, `PLATFORM_TOMBSTONE`) rather than silently passed off as complete text.
-- **Reader-Verifiable AI Format (`WEIBO_AI_2`)** — Separates top-level commentary from `//@` repost chains and source bodies, deduplicates repeated texts (`REF=W<n>.RT` / `REF=W<n>.OWN`), and can generate budget-limited or multi-part copies from memory after export without re-fetching.
-- **Independent Image Backup** — Downloads timeline images (standard photos, GIFs, and Live Photo still frames) over credential-free HTTPS with SHA-256 verification, resumable local manifests (`manifest.json`), and explicit enumeration gap reporting.
+1. Download `WeiboTextArchiver_Windows.zip` and compare its SHA-256 with the release notes or `SHA256.txt`. Extract the entire ZIP. Keep the `_internal` folder beside `WeiboTextArchiver.exe` and launch the executable.
+2. Select **扫码登录 / 更新** and scan the Weibo QR code. Use **填入我的账号** for your own timeline, or enter a numeric UID or profile URL. Text export also accepts nickname and vanity links.
+3. Try **测试导出** (Latest 20 posts) to check access. Starting with v0.10.0, a trial preserves the account’s existing snapshot and creates one only if none exists.
+4. For a regular export, choose all accessible posts, the latest N, or a start date. Pick the outputs and folder, then select **开始导出 →**.
 
-## Quick Start
+Weibo’s undocumented web interfaces can change. A full snapshot covers what the signed-in account can access. The app marks unavailable text and unverified previews, and stops when it cannot establish that pagination ended correctly.
 
-### Standalone Windows Release (Recommended)
+## Choose an output
 
-1. Download `WeiboTextArchiver_Windows.zip` from [GitHub Releases](https://github.com/Berunkasuteru/weibo-text-archiver/releases) and verify its SHA-256 checksum (against `SHA256.txt` when attached, or the checksum in the release notes).
-2. Extract the full archive (keep `WeiboTextArchiver.exe` alongside `_internal\`) and launch `WeiboTextArchiver.exe`.
+| Goal | In the app | What you get |
+| --- | --- | --- |
+| Read the Full Archive | **完整归档** | Markdown with timestamps, visibility, engagement, and reposted sources |
+| Prepare the AI Analysis Edition | **AI 分析版** | Public top-level posts by default, with comments, repost chains, and sources separated in `WEIBO_AI_2` |
+| Select posts or fields | **自定义导出** | Markdown with independent filters for keywords, dates, visibility, and post type |
+| Keep a portable snapshot | **导出 JSON / HTML 图文版…** | Structured JSON (`*_结构化备份.json`) or searchable HTML (`*_图文浏览版.html`) with local image links |
+| Save images | **图片备份…** | Photos, GIFs, Live Photo stills, and a resumable `WeiboImages_<UID>/manifest.json` |
 
-### Run from Source
+**Check visibility before sharing.** Custom AI layouts use the custom filters. Enable **按可见范围筛选** and select only **公开** for public posts. JSON and HTML always include the entire snapshot. Keep the linked images with the HTML file.
 
-Requires Windows 10/11 and Python 3.10+ with `tkinter` (`qrcode` 8.2 is vendored under `vendor/qrcode/`, so no external runtime dependency installation is required):
+## Reuse a snapshot
+
+Open **离线缓存…** and choose a local snapshot or **打开 JSON 备份…**. Re-export Markdown, create AI volumes, or generate JSON and HTML offline. The app reads and writes schema 5 snapshots up to 128 MiB.
+
+**增量更新** fetches from one day before the latest post and merges by post ID. A regular fetch replaces the account’s cached snapshot. Save a portable JSON copy to keep a particular version.
+
+### Fit an AI file to a context window
+
+Start with full sources. Repeated copies of the same source already share a reference. If many different long sources dominate the file, **生成更小的 AI 版…** can limit each to 400 or 150 characters. Comments, repost chains, and UID-confirmed self-reposts stay intact.
+
+To keep all text, split by character count. Each part has its own record numbers, references, and final `END` line. Its header alone can exceed 2,000 characters. Very small targets can produce one file per post. Oversized records stay intact. Token counts are estimates.
+
+## Privacy · No Built-In LLM
+
+AI export writes a local file. Any upload to an AI service is initiated solely by you. Windows protects the saved login with DPAPI. Preferences, including custom keywords, and cached posts remain on disk after you clear the login.
+
+The app uses HTTPS for Weibo, downloads images without login cookies, and checks GitHub once at startup for a newer release. It collects no telemetry and installs no updates.
+
+## Run from source
+
+Use Windows 10 or 11 with Python 3.10+ and Tk. The repository includes `qrcode` for login.
 
 ```powershell
 python -m weibo_archive.app
 ```
 
-### Typical Workflow
-
-The desktop GUI uses Simplified Chinese labels tailored for Weibo archiving:
-
-1. **Sign In** — Click **扫码登录 / 更新** (Scan QR / Update) to sign in via Weibo Passport QR code.
-2. **Target** — Use the signed-in account, or enter a target UID / Weibo profile URL.
-3. **Range** — Start with **测试导出** (Trial Export — Latest 20 posts) to verify access, or select **全量快照** (Full Archive), **最近 N 条** (Latest N), or **从 YYYY-MM-DD 起** (Since Date).
-4. **Outputs** — Check one or more of **AI 分析版** (AI Analysis Edition), **完整归档** (Full Archive), or **自定义导出** (Custom Export), choose an output folder, and click **开始导出 →**.
-
-## Output Modes
-
-| Mode | Purpose | Default Output Naming |
-| :--- | :--- | :--- |
-| **Full Archive** | Human-readable archival record with complete metadata, engagement counts, timestamps, and visibility labels. | `<Name>_<UID>_<Range>_完整.md` |
-| **AI Analysis Edition** | Compact, structured `WEIBO_AI_2` Markdown with separated authorship layers and body deduplication. Supports on-demand smaller/split copies after export. | `<Name>_<UID>_<Range>_AI分析版.md` |
-| **Custom Export** | User-selected metadata fields and content filters (original posts vs. reposts, visibility, keyword filters). | `<Name>_<UID>_<Range>_自定义_完整.md` or `*_自定义_AI分析.md` |
-| **Image Backup** | Separate window (**图片备份…**) that saves timeline images and `manifest.json` without coupling to text export. | `WeiboImages_<UID>/` |
-
-## Privacy & Security
-
-- **Local-First & No Built-In LLM** — The application never uploads your archive to third-party servers. Generating an **AI Analysis Edition** only writes a local Markdown file; if you later upload that file to an external AI service, that disclosure is initiated solely by you.
-- **DPAPI Credential Storage** — Login cookies are encrypted with Windows DPAPI (`CryptProtectData`) under `%LOCALAPPDATA%\WeiboTextExporter\credential.dat` and can be cleared from the UI at any time.
-- **Strict Redirect & Host Policy** — Saved cookies are sent only to HTTPS `weibo.cn`, `weibo.com`, and `sina.com.cn` hosts on the default port. Image CDN requests use a separate client that sends no cookies or credentials.
-- **Diagnostics Redaction** — Local error logs (`last_error.txt`) automatically scrub cookies, tokens, and raw response bodies.
-- **Silent Update Check** — On startup, the app makes a single unauthenticated HTTPS request to `api.github.com` to check for a newer release and fails silently if offline.
-
-## Development & Verification
+Run the offline checks in a desktop session.
 
 ```powershell
-# Check runtime and build dependencies
-python tools/build/environment_check.py
-
-# Run test suites
 python tests/run_tests.py
 python tests/test_image_core.py
 python tests/test_image_ui.py
-
-# Build reproducible Windows release bundle (onedir + normalized ZIP + SHA256)
-tools\windows\BUILD_WINDOWS.bat
 ```
 
-## Documentation & License
-
-- [Architecture](docs/ARCHITECTURE.md) · [Engineering Decisions](docs/DECISIONS.md) · [Source Notes](docs/SOURCE_NOTES.md)
-- [Security Policy](docs/SECURITY.md) · [Changelog](CHANGELOG.md) · [Third-Party Notices](vendor/THIRD_PARTY_NOTICES.txt)
-- Licensed under the [MIT License](LICENSE).
+[Architecture and build](docs/ARCHITECTURE.md) · [Decisions](docs/DECISIONS.md) · [Source notes](docs/SOURCE_NOTES.md) · [Third-party notices](vendor/THIRD_PARTY_NOTICES.txt) · [MIT license](LICENSE)

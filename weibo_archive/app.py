@@ -2,11 +2,9 @@ from __future__ import annotations
 
 import os
 import queue
-import re
 import threading
 import time
-import urllib.parse
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import date, datetime
 from pathlib import Path
 import tkinter as tk
@@ -25,23 +23,22 @@ from .credentials import (
 from .export_options import (
     AIVisibilityOptions,
     CustomFilterOptions,
-    CustomFilterReport,
     DateFormat,
     ExportLayout,
     ExportOptions,
-    ExportPreset,
     ExportSelection,
     build_export_selections,
-    filter_archive,
-    filter_archive_visibility,
     filter_report_notice,
     filter_summary,
     options_summary,
     parse_filter_terms,
-    visibility_scope_text,
 )
-from .ai_format import estimate_tokens, render_ai_markdown
-from .exporter import export_ai_variant, export_markdown
+from .export_pipeline import (
+    ExportRequest,
+    export_summary,
+    render_export_selections,
+)
+from .exporter import export_ai_variant
 from .models import (
     Archive,
     ArchiveIntegrity,
@@ -53,13 +50,10 @@ from .models import (
 from .network import AuthenticationExpired, Cancelled, NetworkError, RateLimited
 from .offline_archive import (
     OfflineArchiveError,
-    export_offline_html,
-    export_portable_json,
-    incremental_since_date,
-    list_cached_archives,
     load_normalized_archive_file,
     merge_incremental_archives,
 )
+from .offline_ui import OfflineWindow, open_bundle_export_dialog
 from .paths import (
     APP_ICON_PNG,
     default_output_dir,
@@ -69,7 +63,24 @@ from .paths import (
 from .security import redact_text, save_detailed_error
 from .settings import UiPreferences, load_ui_settings, save_ui_settings
 from .storage import save_normalized_archive
+from .targets import (
+    TEST_EXPORT_LIMIT,
+    extract_uid,
+    is_obvious_single_post_url,
+    is_weibo_url_without_uid,
+    parse_fetch_range,
+    saved_recent_count,
+)
 from .tasking import TaskManager, TaskState
+from .ui_common import (
+    ActivityIndicator,
+    DialogTask,
+    ScrollableBody,
+    format_elapsed_time,
+    grab_modal,
+    launch_with_system,
+    ui_scale,
+)
 from .update_check import (
     GITHUB_LATEST_RELEASE_PAGE,
     find_newer_github_version,
@@ -80,35 +91,13 @@ from .image_ui import image_task_active, open_image_window
 
 APP_TITLE = "Weibo Text Archiver"
 APP_SUBTITLE = "把微博历史整理成便于长期保存与 AI 分析的本地归档"
-TEST_EXPORT_LIMIT = 20
 DEFAULT_WINDOW_WIDTH = 860
-DEFAULT_COMPACT_HEIGHT = 760
+DEFAULT_COMPACT_HEIGHT = 650
 MIN_WINDOW_HEIGHT = 650
 # Tk geometry is the client area; leave room for the title bar and borders.
 WINDOW_FRAME_ALLOWANCE = 48
 # A full-archive run logs one line per page; keep the widget from growing forever.
 MAX_LOG_LINES = 2000
-
-
-@dataclass(frozen=True)
-class ExportRequest:
-    uid: str
-    fetch_range: FetchRange
-    output_dir: Path
-    export_selections: tuple[ExportSelection, ...]
-    fallback_dir: Path | None = None
-    auth_retry_count: int = 0
-    target_url: str | None = None
-    incremental_cache_path: Path | None = None
-
-
-def format_elapsed_time(seconds: float) -> str:
-    total_seconds = max(0, int(seconds))
-    hours, remainder = divmod(total_seconds, 3600)
-    minutes, seconds = divmod(remainder, 60)
-    if hours:
-        return f"{hours}:{minutes:02}:{seconds:02}"
-    return f"{minutes:02}:{seconds:02}"
 
 
 def activity_status_text(read_count: int, elapsed_seconds: float) -> str:
@@ -177,14 +166,6 @@ def _enable_system_dpi_awareness() -> None:
         pass
 
 
-def _ui_scale(widget) -> float:
-    """Real pixels per 96-DPI design pixel; 1.0 unless Tk runs DPI-aware on a scaled display."""
-    try:
-        return max(1.0, round(widget.winfo_fpixels("1i") / 96.0, 2))
-    except tk.TclError:
-        return 1.0
-
-
 def _scaled_distance(value, factor: float):
     parts = value if isinstance(value, (tuple, list)) else str(value).split()
     if not parts:
@@ -237,193 +218,6 @@ def _load_app_icon(window, icon_path: Path = APP_ICON_PNG):
         return None
 
 
-_PROFILE_TAB_SEGMENTS = frozenset(
-    {
-        "profile",
-        "home",
-        "feed",
-        "info",
-        "about",
-        "follow",
-        "follows",
-        "following",
-        "fans",
-        "followers",
-        "album",
-        "photos",
-        "photo",
-        "video",
-        "videos",
-        "article",
-        "articles",
-        "weibo",
-        "original",
-        "super",
-        "manage",
-        "all",
-        "mine",
-    }
-)
-
-
-def _path_segments(parsed: urllib.parse.SplitResult) -> list[str]:
-    return [
-        urllib.parse.unquote(segment).strip()
-        for segment in parsed.path.split("/")
-        if segment.strip()
-    ]
-
-
-def extract_uid(value: str) -> str:
-    raw = (value or "").strip()
-    if not raw:
-        return ""
-    parsed = _parse_weibo_url(raw)
-    if parsed is not None:
-        if is_obvious_single_post_url(raw):
-            return ""
-        segments = _path_segments(parsed)
-        if segments:
-            first = segments[0].casefold()
-            if first in {"u", "profile"} and len(segments) >= 2:
-                if re.fullmatch(r"\d{5,}", segments[1]):
-                    return segments[1]
-            elif first == "p" and len(segments) >= 2:
-                matched = re.fullmatch(r"100505(\d{5,})", segments[1])
-                if matched:
-                    return matched.group(1)
-            elif re.fullmatch(r"\d{5,}", segments[0]):
-                if len(segments) == 1 or segments[1].casefold() in _PROFILE_TAB_SEGMENTS:
-                    return segments[0]
-        query = urllib.parse.parse_qs(parsed.query, keep_blank_values=False)
-        for key in ("uid", "user_id"):
-            for candidate in query.get(key, ()):
-                stripped = candidate.strip()
-                if re.fullmatch(r"\d{5,}", stripped):
-                    return stripped
-        for candidate in query.get("containerid", ()):
-            matched = re.fullmatch(r"(?:100505|230413|107603)(\d{5,})", candidate.strip())
-            if matched:
-                return matched.group(1)
-        return ""
-    m = re.search(r"(?<!\d)(\d{5,})(?!\d)", raw)
-    return m.group(1) if m else ""
-
-
-def _parse_weibo_url(value: str) -> urllib.parse.SplitResult | None:
-    raw = (value or "").strip()
-    if not raw:
-        return None
-    candidate = raw
-    if "://" not in candidate and re.match(
-        r"^(?:[A-Za-z0-9-]+\.)*weibo\.(?:com|cn)(?:/|$)",
-        candidate,
-        re.IGNORECASE,
-    ):
-        candidate = "https://" + candidate
-    try:
-        parsed = urllib.parse.urlsplit(candidate)
-    except ValueError:
-        return None
-    host = (parsed.hostname or "").lower()
-    if host != "weibo.com" and not host.endswith(".weibo.com"):
-        if host != "weibo.cn" and not host.endswith(".weibo.cn"):
-            return None
-    return parsed
-
-
-def is_obvious_single_post_url(value: str) -> bool:
-    parsed = _parse_weibo_url(value)
-    if parsed is None:
-        return False
-    segments = _path_segments(parsed)
-    folded = {segment.casefold() for segment in segments}
-    if folded & {"detail", "status"}:
-        return True
-    if len(segments) == 2 and re.fullmatch(r"\d{5,13}", segments[0]):
-        second = segments[1]
-        if second.casefold() not in _PROFILE_TAB_SEGMENTS:
-            if (
-                re.fullmatch(r"\d{14,}", second)
-                or re.fullmatch(r"[A-Za-z0-9]{8,12}", second)
-                or (re.fullmatch(r"[A-Za-z0-9]{7}", second) and any(ch.isdigit() for ch in second))
-            ):
-                return True
-    return False
-
-
-def is_weibo_url_without_uid(value: str) -> bool:
-    parsed = _parse_weibo_url(value)
-    if parsed is None or is_obvious_single_post_url(value):
-        return False
-    return not extract_uid(value)
-
-
-def parse_fetch_range(
-    mode_value: str | RangeMode,
-    recent_raw: str = "",
-    since_raw: str = "",
-    *,
-    trial: bool = False,
-) -> FetchRange:
-    if trial:
-        return FetchRange.trial(TEST_EXPORT_LIMIT)
-
-    try:
-        mode = (
-            mode_value
-            if isinstance(mode_value, RangeMode)
-            else RangeMode(mode_value)
-        )
-    except ValueError as exc:
-        raise ValueError("未知导出范围。") from exc
-
-    if mode is RangeMode.TRIAL:
-        return FetchRange.trial(TEST_EXPORT_LIMIT)
-    if mode is RangeMode.ALL:
-        return FetchRange.all()
-    if mode is RangeMode.RECENT:
-        try:
-            count = int(str(recent_raw).strip())
-        except ValueError:
-            raise ValueError("“最近 N 条”必须填写整数。") from None
-        if not 1 <= count <= 50000:
-            raise ValueError("最近条数请输入 1～50000。")
-        return FetchRange.recent(count)
-    if mode is RangeMode.SINCE:
-        raw = str(since_raw).strip()
-        try:
-            d = date.fromisoformat(raw)
-        except ValueError:
-            raise ValueError(
-                "起始日期请按 YYYY-MM-DD 填写，例如 2024-01-01。"
-            ) from None
-        if d > date.today():
-            raise ValueError("起始日期不能晚于今天。")
-        return FetchRange.since_date(d)
-    raise ValueError("未知导出范围。")
-
-
-def launch_with_system(
-    path: Path,
-    launcher=None,
-) -> tuple[bool, str]:
-    """Open an existing output path without shell commands or import-time OS assumptions."""
-    target = Path(path)
-    if not target.exists():
-        return False, "目标已经不存在，可能已被移动或删除。"
-
-    selected_launcher = launcher if launcher is not None else getattr(os, "startfile", None)
-    if selected_launcher is None:
-        return False, "当前系统不支持此打开方式。"
-
-    try:
-        selected_launcher(str(target))
-    except OSError:
-        return False, "Windows 无法打开该目标；请检查文件关联或访问权限。"
-    return True, ""
-
-
 def ai_size_text(stats: dict) -> str:
     """Size of an AI output as a reader will meet it; the token figure is only a rough guide."""
     chars = int(stats["output_chars"])
@@ -466,258 +260,11 @@ def completion_integrity_lines(integrity: ArchiveIntegrity) -> list[str]:
     ]
 
 
-def render_export_selections(
-    archive: Archive,
-    export_selections: tuple[ExportSelection, ...],
-    output_dir: Path,
-    fallback_dir: Path | None,
-    *,
-    before_commit=None,
-    log_fn=None,
-) -> tuple[list[dict], list[dict], Path]:
-    """Filter and write all requested Markdown export selections for an Archive."""
-    outputs: list[dict] = []
-    failures: list[dict] = []
-    current_dir = output_dir
-    current_fallback = fallback_dir
-
-    for selection in export_selections:
-        if before_commit is not None:
-            before_commit()
-
-        render_archive = archive
-        filter_report: CustomFilterReport | None = None
-        visibility_report = None
-        selection_notice = None
-        if selection.preset is ExportPreset.AI_COMPACT:
-            render_archive, visibility_report = filter_archive_visibility(
-                archive,
-                selection.visibility_states,
-            )
-        elif selection.preset is ExportPreset.CUSTOM:
-            render_archive, filter_report = filter_archive(
-                archive,
-                selection.custom_filter,
-            )
-            selection_notice = filter_report_notice(
-                filter_report,
-                english=selection.options.layout is ExportLayout.AI,
-            )
-
-        unknown_excluded = (
-            visibility_report.unknown_excluded_count
-            if visibility_report is not None
-            else filter_report.unknown_visibility_count
-            if filter_report is not None
-            else 0
-        )
-
-        def write_selection(target_dir: Path):
-            return export_markdown(
-                render_archive,
-                target_dir,
-                selection.options,
-                selection.filename_suffix,
-                before_commit=before_commit,
-                selection_notice=selection_notice,
-                visibility_scope=visibility_scope_text(selection.visibility_states),
-                unknown_visibility_excluded_count=unknown_excluded,
-            )
-
-        try:
-            try:
-                output_path, stats = write_selection(current_dir)
-            except PermissionError:
-                if current_fallback is None:
-                    raise
-                current_dir = prepare_output_dir(current_fallback)
-                current_fallback = None
-                if log_fn is not None:
-                    log_fn(f"应用目录不可写，改用备用保存位置：{current_dir}")
-                output_path, stats = write_selection(current_dir)
-        except Cancelled:
-            raise
-        except Exception as exc:
-            safe_error = redact_text(exc)
-            failures.append({"label": selection.label, "error": safe_error})
-            if log_fn is not None:
-                log_fn(f"{selection.label} 本地输出失败：{safe_error}")
-            continue
-
-        current_fallback = None
-        outputs.append(
-            {
-                "label": selection.label,
-                "path": output_path,
-                "options": selection.options,
-                "stats": stats,
-                "filter_report": filter_report,
-                "visibility_report": visibility_report,
-                # Lets the completion window write a smaller AI file
-                # from this same snapshot without fetching again.
-                "variant_source": (
-                    {
-                        "archive": render_archive,
-                        "filename_suffix": selection.filename_suffix,
-                        "selection_notice": selection_notice,
-                        "visibility_scope": visibility_scope_text(
-                            selection.visibility_states
-                        ),
-                        "unknown_visibility_excluded_count": unknown_excluded,
-                    }
-                    if selection.options.layout is ExportLayout.AI
-                    else None
-                ),
-            }
-        )
-        if log_fn is not None:
-            log_fn(f"已生成 {selection.label}：{output_path.name}")
-
-    if not outputs:
-        failed_labels = "、".join(item["label"] for item in failures)
-        raise RuntimeError(f"所有本地输出均失败：{failed_labels}")
-    return outputs, failures, current_dir
-
-
-class ActivityIndicator(tk.Canvas):
-    """Small indeterminate data-eater indicator driven only by Tk's event loop."""
-
-    _INTERVAL_MS = 45
-    _PASS_FRAMES = 56
-    _LAST_FRAME = _PASS_FRAMES * 2
-    _DOT_X = (46, 72, 98, 124, 150, 176, 202)
-
-    def __init__(self, master):
-        background = ttk.Style(master).lookup("TFrame", "background") or "#f0f0f0"
-        self._scale = _ui_scale(master)
-        super().__init__(
-            master,
-            width=round(240 * self._scale),
-            height=round(16 * self._scale),
-            background=background,
-            borderwidth=0,
-            highlightthickness=0,
-        )
-        self._after_id: str | None = None
-        self._frame = 0
-        self._running = False
-        self.bind("<Destroy>", self._on_destroy, add="+")
-
-    def start(self) -> None:
-        if self._running:
-            return
-        try:
-            if not self.winfo_exists():
-                return
-            self._running = True
-            self._frame = 0
-            self._draw_frame()
-            self._schedule()
-        except tk.TclError:
-            self._running = False
-            self._after_id = None
-
-    def stop(self) -> None:
-        self._running = False
-        after_id, self._after_id = self._after_id, None
-        if after_id is not None:
-            try:
-                self.after_cancel(after_id)
-            except tk.TclError:
-                pass
-        try:
-            self.delete("activity_item")
-        except tk.TclError:
-            pass
-
-    def _schedule(self) -> None:
-        if self._running and self._after_id is None:
-            self._after_id = self.after(self._INTERVAL_MS, self._tick)
-
-    def _tick(self) -> None:
-        self._after_id = None
-        if not self._running:
-            return
-        try:
-            self._frame = (self._frame + 1) % self._LAST_FRAME
-            self._draw_frame()
-            self._schedule()
-        except tk.TclError:
-            self._running = False
-            self._after_id = None
-
-    def _draw_frame(self) -> None:
-        pass_frame = self._frame % self._PASS_FRAMES
-        moving_right = self._frame < self._PASS_FRAMES
-        progress = pass_frame / (self._PASS_FRAMES - 1)
-        character_x = round(12 + 216 * progress) if moving_right else round(228 - 216 * progress)
-        center_y = 8
-        radius = 5
-        background = self.cget("background")
-
-        self.delete("activity_item")
-        visible_dots = (
-            (x for x in self._DOT_X if x > character_x + radius)
-            if moving_right
-            else (x for x in self._DOT_X if x < character_x - radius)
-        )
-        for x in visible_dots:
-            self.create_oval(
-                x - 2,
-                center_y - 2,
-                x + 2,
-                center_y + 2,
-                fill="#888888",
-                outline="",
-                tags="activity_item",
-            )
-
-        self.create_oval(
-            character_x - radius,
-            center_y - radius,
-            character_x + radius,
-            center_y + radius,
-            fill="#444444",
-            outline="",
-            tags="activity_item",
-        )
-        mouth_direction = 1 if moving_right else -1
-        if (self._frame // 3) % 2 == 0:
-            mouth_edge = character_x + mouth_direction * (radius + 1)
-            self.create_polygon(
-                character_x,
-                center_y,
-                mouth_edge,
-                center_y - 4,
-                mouth_edge,
-                center_y + 4,
-                fill=background,
-                outline=background,
-                tags="activity_item",
-            )
-        else:
-            self.create_line(
-                character_x,
-                center_y,
-                character_x + mouth_direction * (radius + 1),
-                center_y,
-                fill=background,
-                width=1,
-                tags="activity_item",
-            )
-        if self._scale != 1.0:
-            self.scale("activity_item", 0, 0, self._scale, self._scale)
-
-    def _on_destroy(self, event) -> None:
-        if event.widget is self:
-            self.stop()
-
-
 class App(tk.Tk):
     def __init__(self, *, settings_path: Path | None = None):
         super().__init__()
         self._settings_path = settings_path
-        self.ui_scale = _ui_scale(self)
+        self.ui_scale = ui_scale(self)
         self._app_icon_image = _load_app_icon(self)
         self.title(f"{APP_TITLE} · {VERSION_DISPLAY}")
         self.geometry(
@@ -756,9 +303,9 @@ class App(tk.Tk):
         self._logged_in_uid = ""
         self._logged_in_name = ""
         self.status_var = tk.StringVar(value="就绪")
-        self.progress_detail_var = tk.StringVar(value="等待任务")
+        self.progress_detail_var = tk.StringVar(value="登录后可抓取微博，也可以直接打开离线缓存。")
         self.activity_status_var = tk.StringVar(value="")
-        self.range_hint_var = tk.StringVar(value="默认：抓取当前接口能访问到的全部微博。")
+        self.range_hint_var = tk.StringVar()
         self.logs_visible = False
         self._compact_geometry: tuple[int, int, int, int] | None = None
         self._poll_after_id: str | None = None
@@ -773,15 +320,17 @@ class App(tk.Tk):
 
         self._configure_style()
         self._build_ui()
+        self._refresh_login_status()
+        if self.tasks.state is TaskState.READY:
+            self.progress_detail_var.set("已保存登录信息。填写目标账号即可导出。")
+        self._update_range_controls()
+        self._update_content_controls()
         self.update_idletasks()
         compact_height = _compact_window_height(
             self._px(DEFAULT_COMPACT_HEIGHT),
             self.winfo_reqheight(),
         )
         self._place_initial_window(compact_height)
-        self._refresh_login_status()
-        self._update_range_controls()
-        self._update_content_controls()
         self._poll_after_id = self.after(100, self._poll_events)
         self._update_after_id = self.after(500, self._start_update_check)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -793,472 +342,306 @@ class App(tk.Tk):
 
     def _configure_style(self):
         style = ttk.Style(self)
-        try:
-            style.theme_use("vista" if os.name == "nt" else "clam")
-        except tk.TclError:
-            pass
+        style.theme_use("clam")
+        ink, muted = "#18343b", "#526872"
+        teal, border = "#087571", "#ccd9dd"
+        shell, white = "#f3f6f7", "#ffffff"
+        face = "Microsoft YaHei UI"
+        self.configure(background=shell)
+        self.option_add("*TEntry.font", (face, 10))
+        style.configure(".", font=(face, 10), foreground=ink, background=white)
+        style.configure("TFrame", background=white)
+        style.configure("Shell.TFrame", background=shell)
+        style.configure("Card.TFrame", background=white, relief="flat")
+        style.configure("Rule.TFrame", background="#e1e9ec")
+        style.configure("TLabel", background=white, foreground=ink)
+        style.configure("Hero.TLabel", font=("Segoe UI", 19, "bold"), background=shell)
+        style.configure("Sub.TLabel", font=(face, 9), foreground=muted, background=shell)
+        style.configure("Version.TLabel", font=("Segoe UI", 9), foreground=muted, background=shell)
+        style.configure("Section.TLabel", font=(face, 10, "bold"))
+        style.configure("DialogTitle.TLabel", font=(face, 14, "bold"))
+        style.configure("Status.TLabel", font=(face, 10, "bold"), foreground=teal)
+        style.configure("Muted.TLabel", foreground=muted, font=(face, 9))
+        style.configure("Hint.TLabel", foreground=muted, background=shell, font=(face, 9))
+        style.configure("Warning.TLabel", foreground="#9a481c", font=(face, 9))
+        style.configure("Update.TLabel", foreground=teal, background=shell, font=(face, 9, "underline"))
 
-        style.configure("Hero.TLabel", font=("Segoe UI", 21, "bold"))
-        style.configure("Sub.TLabel", font=("Microsoft YaHei UI", 10))
-        style.configure("Section.TLabel", font=("Segoe UI", 9, "bold"))
-        style.configure("Status.TLabel", font=("Consolas", 9))
-        style.configure("Primary.TButton", padding=(self._px(16), self._px(8)))
-        style.configure("Quiet.TButton", padding=(self._px(10), self._px(6)))
         style.configure(
-            "CompletionAction.TButton", padding=(self._px(16), self._px(8))
+            "TEntry", fieldbackground=white, bordercolor=border, lightcolor=white,
+            darkcolor=white, padding=self._px(5), insertcolor=ink,
         )
-        style.configure("Card.TFrame", relief="solid", borderwidth=1)
-        style.configure("Muted.TLabel", foreground="#666666")
-        style.configure(
-            "Update.TLabel",
-            foreground="#005fb8",
-            font=("Microsoft YaHei UI", 9, "underline"),
+        style.map(
+            "TEntry", bordercolor=[("focus", teal)], fieldbackground=[("disabled", shell)],
+            foreground=[("disabled", "#687b83")],
         )
+        for kind in ("TCheckbutton", "TRadiobutton"):
+            style.configure(kind, background=white, indicatorbackground=white, padding=self._px(2))
+            if "vista" in style.theme_names():
+                # Keep the Windows check mark and its disabled/selected states.
+                indicator = kind[1:] + ".indicator"
+                native = "Native." + indicator
+                style.element_create(native, "from", "vista", indicator)
+                layout = style.layout(kind)
+                layout[0][1]["children"][0] = (native, {"side": "left"})
+                style.layout(kind, layout)
+            style.map(
+                kind, background=[("active", white)], foreground=[("disabled", "#809099")],
+                indicatorbackground=[("disabled", "#e3eaed"), ("selected", teal)],
+                indicatorforeground=[("selected", white)], bordercolor=[("active", teal)],
+            )
+        for name, primary in (
+            ("Quiet.TButton", False), ("Primary.TButton", True),
+        ):
+            bg = teal if primary else white
+            hover = "#05605e" if primary else "#edf6f6"
+            pressed = "#064d4d" if primary else "#d9eeed"
+            style.configure(
+                name, width=0, relief="raised", borderwidth=1, bordercolor=teal if primary else border,
+                font=(face, 10, "bold") if primary else (face, 10),
+                foreground=white if primary else ink, focuscolor=white if primary else teal,
+                padding=(self._px(15 if primary else 11), self._px(6)),
+                **{key: bg for key in ("background", "lightcolor", "darkcolor")},
+            )
+            fill = [("disabled", "#eef2f3"), ("pressed", pressed), ("active", hover)]
+            style.map(
+                name, background=fill, lightcolor=fill, darkcolor=fill,
+                bordercolor=[("disabled", "#dde6e8"), ("focus", teal), ("active", teal)],
+                foreground=[("disabled", "#829198")],
+            )
+        style.configure("Treeview", rowheight=self._px(30), fieldbackground=white, bordercolor=border)
+        style.map("Treeview", background=[("selected", "#dff2f1")], foreground=[("selected", "#095755")])
+        style.configure("Treeview.Heading", font=(face, 9, "bold"), padding=self._px(6), background=shell)
+        style.configure("Vertical.TScrollbar", arrowsize=self._px(12), troughcolor=shell)
 
     def _build_ui(self):
-        self.root_frame = ttk.Frame(self, padding=(24, 20, 24, 18))
+        self.root_frame = ttk.Frame(self, style="Shell.TFrame", padding=(22, 16, 22, 16))
         self.root_frame.pack(fill="both", expand=True)
 
-        # Hero
-        hero = ttk.Frame(self.root_frame)
-        hero.pack(fill="x")
-        ttk.Label(hero, text=APP_TITLE, style="Hero.TLabel").pack(side="left")
-        version_panel = ttk.Frame(hero)
-        version_panel.pack(side="right", anchor="n")
-        ttk.Label(
-            version_panel,
-            text=VERSION_DISPLAY,
-            style="Muted.TLabel",
-        ).pack(anchor="e", pady=(8, 0))
-        self.update_notice_label = ttk.Label(
-            version_panel,
-            text="",
-            style="Update.TLabel",
-            cursor="hand2",
-            takefocus=True,
+        hero = ttk.Frame(self.root_frame, style="Shell.TFrame")
+        hero.pack(fill="x", pady=(0, 15))
+        if self._app_icon_image is not None:
+            ratio = max(1, round(self._app_icon_image.width() / self._px(45)))
+            self._header_icon = self._app_icon_image.subsample(ratio)
+            ttk.Label(hero, image=self._header_icon, style="Sub.TLabel").pack(side="left", padx=(0, 12))
+
+        self.image_backup_btn = ttk.Button(
+            hero, text="图片备份…", style="Quiet.TButton", command=lambda: open_image_window(self),
         )
+        self.image_backup_btn.pack(side="right")
+        self.offline_tools_btn = ttk.Button(
+            hero, text="离线缓存…", style="Quiet.TButton", command=lambda: OfflineWindow(self),
+        )
+        self.offline_tools_btn.pack(side="right", padx=(0, 8))
+
+        heading = ttk.Frame(hero, style="Shell.TFrame")
+        heading.pack(side="left", fill="x", expand=True)
+        title = ttk.Frame(heading, style="Shell.TFrame")
+        title.pack(fill="x")
+        ttk.Label(title, text=APP_TITLE, style="Hero.TLabel").pack(side="left")
+        ttk.Label(title, text=f"v{VERSION_DISPLAY}", style="Version.TLabel").pack(
+            side="left", padx=(10, 0), pady=(6, 0)
+        )
+        self.update_notice_label = ttk.Label(
+            title, text="", style="Update.TLabel", cursor="hand2", takefocus=True,
+        )
+
         def open_release_page(_event=None):
             if not launch_official_release_page():
                 messagebox.showerror(
-                    "无法打开",
-                    "Windows 无法打开官方发布页面，请手动访问：\n"
-                    + GITHUB_LATEST_RELEASE_PAGE,
-                    parent=self.root_frame,
+                    "无法打开", "Windows 无法打开官方发布页面，请手动访问：\n" + GITHUB_LATEST_RELEASE_PAGE,
+                    parent=self,
                 )
 
         for seq in ("<Button-1>", "<Return>", "<space>"):
             self.update_notice_label.bind(seq, open_release_page)
-        ttk.Label(
-            self.root_frame,
-            text=APP_SUBTITLE,
-            style="Sub.TLabel",
-        ).pack(anchor="w", pady=(0, 18))
+        ttk.Label(heading, text=APP_SUBTITLE, style="Sub.TLabel").pack(anchor="w")
 
-        # Packed before the settings so that a window shorter than its content
-        # keeps the actions and status visible and scrolls only the settings.
-        self.footer_frame = ttk.Frame(self.root_frame)
+        self.footer_frame = ttk.Frame(self.root_frame, style="Shell.TFrame")
         self.footer_frame.pack(side="bottom", fill="x")
-
-        self.settings_area = ttk.Frame(self.root_frame)
+        self.settings_area = ScrollableBody(self.root_frame)
         self.settings_area.pack(fill="both", expand=True)
-        self.settings_canvas = tk.Canvas(
-            self.settings_area,
-            background=ttk.Style(self).lookup("TFrame", "background") or "#f0f0f0",
-            borderwidth=0,
-            highlightthickness=0,
-            yscrollincrement=self._px(24),
-        )
-        self.settings_scroll = ttk.Scrollbar(
-            self.settings_area,
-            orient="vertical",
-            command=self.settings_canvas.yview,
-        )
-        self.settings_canvas.configure(yscrollcommand=self.settings_scroll.set)
-        self.settings_canvas.pack(side="left", fill="both", expand=True)
-        self.settings_frame = ttk.Frame(self.settings_canvas)
-        self._settings_window = self.settings_canvas.create_window(
-            0, 0, anchor="nw", window=self.settings_frame
-        )
-        self.settings_canvas.bind("<Configure>", self._on_settings_canvas_configure)
-        self.bind("<MouseWheel>", self._on_settings_mousewheel, add="+")
-        self.bind("<FocusIn>", self._on_settings_focus_in, add="+")
+        self._build_account_rows()
+        self._build_range_row()
+        self._build_output_rows()
+        self._build_footer()
+        _scale_layout(self, self.ui_scale)
 
-        # Account
-        self._section_label("登录账号")
-        account = ttk.Frame(self.settings_frame, style="Card.TFrame", padding=12)
-        account.pack(fill="x", pady=(4, 14))
+    def _form_row(self, title):
+        form = self.settings_area.content
+        if form.winfo_children():
+            ttk.Frame(form, height=1, style="Rule.TFrame").pack(fill="x", padx=16)
+        row = ttk.Frame(form, padding=(16, 12))
+        row.pack(fill="x")
+        ttk.Label(row, text=title, style="Section.TLabel", width=10).pack(
+            side="left", anchor="n", pady=(5, 0)
+        )
+        fields = ttk.Frame(row)
+        fields.pack(side="left", fill="x", expand=True)
+        return fields
 
-        ttk.Label(account, textvariable=self.login_var).pack(side="left")
+    def _build_account_rows(self):
+        account = self._form_row("登录账号")
         self.clear_login_btn = ttk.Button(
-            account,
-            text="清除登录信息",
-            style="Quiet.TButton",
-            command=self.clear_login,
+            account, text="清除登录信息", style="Quiet.TButton", command=self.clear_login,
         )
         self.clear_login_btn.pack(side="right")
         self.login_btn = ttk.Button(
-            account,
-            text="扫码登录 / 更新",
-            style="Quiet.TButton",
-            command=self.start_login,
+            account, text="扫码登录 / 更新", style="Quiet.TButton", command=self.start_login,
         )
         self.login_btn.pack(side="right", padx=(0, 8))
         self.my_account_btn = ttk.Button(
-            account,
-            text="填入我的账号",
-            style="Quiet.TButton",
-            command=self.identify_and_fill_my_account,
+            account, text="填入我的账号", style="Quiet.TButton", command=self.identify_and_fill_my_account,
         )
         self.my_account_btn.pack(side="right", padx=(0, 8))
+        ttk.Label(account, textvariable=self.login_var, wraplength=235, justify="left").pack(
+            side="left", fill="x", expand=True, padx=(0, 6)
+        )
 
-        # Target
-        self._section_label("目标账号")
-        target = ttk.Frame(self.settings_frame, style="Card.TFrame", padding=12)
-        target.pack(fill="x", pady=(4, 14))
-
-        ttk.Label(
-            target,
-            text="数字 UID、账号主页链接或个性域名链接（如 weibo.com/n/...）",
-            style="Muted.TLabel",
-        ).pack(anchor="w")
+        target = self._form_row("目标账号")
         self.uid_entry = ttk.Entry(target, textvariable=self.uid_var)
-        self.uid_entry.pack(fill="x", pady=(7, 0))
-        self.uid_entry.bind(
-            "<Return>",
-            lambda _event: self.start_export(trial=False),
-            add="+",
-        )
-
-        # Range
-        self._section_label("导出范围")
-        range_card = ttk.Frame(self.settings_frame, style="Card.TFrame", padding=12)
-        range_card.pack(fill="x", pady=(4, 14))
-
-        all_row = ttk.Frame(range_card)
-        all_row.pack(fill="x", pady=2)
-        ttk.Radiobutton(
-            all_row,
-            text="全量快照",
-            variable=self.range_mode_var,
-            value=RangeMode.ALL.value,
-            command=self._update_range_controls,
-        ).pack(side="left")
-
-        recent_row = ttk.Frame(range_card)
-        recent_row.pack(fill="x", pady=2)
-        ttk.Radiobutton(
-            recent_row,
-            text="最近",
-            variable=self.range_mode_var,
-            value=RangeMode.RECENT.value,
-            command=lambda: self._select_range_mode(
-                RangeMode.RECENT, self.recent_entry
-            ),
-        ).pack(side="left")
-        self.recent_entry = ttk.Entry(
-            recent_row,
-            width=8,
-            textvariable=self.recent_count_var,
-        )
-        self.recent_entry.pack(side="left", padx=(8, 6))
-        self.recent_entry.bind(
-            "<Button-1>",
-            lambda _event: self._select_range_mode(
-                RangeMode.RECENT, self.recent_entry
-            )
-            if self.range_mode_var.get() != RangeMode.RECENT.value
-            else None,
-            add="+",
-        )
-        self.recent_entry.bind(
-            "<Return>",
-            lambda _event: self.start_export(trial=False),
-            add="+",
-        )
-        self.recent_suffix_label = ttk.Label(recent_row, text="条")
-        self.recent_suffix_label.pack(side="left")
-
-        since_row = ttk.Frame(range_card)
-        since_row.pack(fill="x", pady=2)
-        ttk.Radiobutton(
-            since_row,
-            text="从",
-            variable=self.range_mode_var,
-            value=RangeMode.SINCE.value,
-            command=lambda: self._select_range_mode(
-                RangeMode.SINCE, self.since_entry
-            ),
-        ).pack(side="left")
-        self.since_entry = ttk.Entry(
-            since_row,
-            width=14,
-            textvariable=self.since_date_var,
-        )
-        self.since_entry.pack(side="left", padx=(8, 6))
-        self.since_entry.bind(
-            "<Button-1>",
-            lambda _event: self._select_range_mode(
-                RangeMode.SINCE, self.since_entry
-            )
-            if self.range_mode_var.get() != RangeMode.SINCE.value
-            else None,
-            add="+",
-        )
-        self.since_entry.bind(
-            "<Return>",
-            lambda _event: self.start_export(trial=False),
-            add="+",
-        )
-        self.since_suffix_label = ttk.Label(since_row, text="起（YYYY-MM-DD）")
-        self.since_suffix_label.pack(side="left")
-
+        self.uid_entry.pack(fill="x")
+        self.uid_entry.bind("<Return>", lambda _event: self.start_export(trial=False))
         ttk.Label(
-            range_card,
-            textvariable=self.range_hint_var,
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(7, 0))
+            target, text="输入数字 UID，或粘贴微博主页链接。支持昵称和个性域名。", style="Muted.TLabel",
+        ).pack(anchor="w", pady=(5, 0))
 
-        # Output selection
-        self._section_label("导出内容")
-        content_card = ttk.Frame(self.settings_frame, style="Card.TFrame", padding=12)
-        content_card.pack(fill="x", pady=(4, 14))
+    def _build_range_row(self):
+        fields = self._form_row("导出范围")
+        row = ttk.Frame(fields)
+        row.pack(fill="x")
+        self.range_buttons = []
 
-        preset_row = ttk.Frame(content_card)
-        preset_row.pack(fill="x")
-        self.output_buttons = []
-        for text, variable in (
+        def choice(text, mode):
+            button = ttk.Radiobutton(
+                row, text=text, variable=self.range_mode_var, value=mode.value,
+                command=lambda: self._select_range_mode(mode),
+            )
+            button.pack(side="left", padx=(18 if self.range_buttons else 0, 0))
+            self.range_buttons.append(button)
+
+        def field(mode, variable, width, suffix):
+            entry = ttk.Entry(row, width=width, textvariable=variable)
+            entry.pack(side="left", padx=(6, 5))
+            entry.bind(
+                "<Button-1>", lambda _event: self._select_range_mode(mode)
+                if self.range_mode_var.get() != mode.value else None,
+            )
+            entry.bind("<Return>", lambda _event: self.start_export(trial=False))
+            label = ttk.Label(row, text=suffix)
+            label.pack(side="left")
+            return entry, label
+
+        choice("全量快照", RangeMode.ALL)
+        choice("最近", RangeMode.RECENT)
+        self.recent_entry, self.recent_suffix_label = field(RangeMode.RECENT, self.recent_count_var, 7, "条")
+        choice("从", RangeMode.SINCE)
+        self.since_entry, self.since_suffix_label = field(
+            RangeMode.SINCE, self.since_date_var, 12, "起（YYYY-MM-DD）",
+        )
+        ttk.Label(fields, textvariable=self.range_hint_var, style="Muted.TLabel", wraplength=560).pack(
+            anchor="w", pady=(5, 0)
+        )
+
+    def _build_output_rows(self):
+        fields = self._form_row("导出内容")
+        presets = ttk.Frame(fields)
+        presets.pack(fill="x")
+        self.custom_settings_btn = ttk.Button(
+            presets, text="自定义设置…", style="Quiet.TButton", command=self._open_custom_settings,
+        )
+        self.custom_settings_btn.pack(side="right")
+
+        def choices(row, pairs):
+            buttons = []
+            for text, variable in pairs:
+                button = ttk.Checkbutton(row, text=text, variable=variable, command=self._update_content_controls)
+                button.pack(side="left", padx=(0, 16))
+                buttons.append(button)
+            return buttons
+
+        self.output_buttons = choices(presets, (
             ("AI 分析版", self.ai_output_var),
             ("完整归档", self.full_output_var),
             ("自定义导出", self.custom_output_var),
-        ):
-            button = ttk.Checkbutton(
-                preset_row,
-                text=text,
-                variable=variable,
-                command=self._update_content_controls,
-            )
-            button.pack(side="left", padx=(0, 18))
-            self.output_buttons.append(button)
-
-        ai_scope_row = ttk.Frame(content_card)
-        ai_scope_row.pack(fill="x", pady=(8, 0))
-        ttk.Label(ai_scope_row, text="AI 分析范围：公开（默认）").pack(side="left")
-        ttk.Label(ai_scope_row, text="另含：", style="Muted.TLabel").pack(
-            side="left", padx=(16, 4)
-        )
-        self.ai_visibility_buttons = []
-        for text, variable in (
+        ))
+        scope = ttk.Frame(fields)
+        scope.pack(fill="x", pady=(9, 0))
+        ttk.Label(scope, text="AI 分析版默认仅含公开微博，可另选", style="Muted.TLabel").pack(side="left", padx=(0, 10))
+        self.ai_visibility_buttons = choices(scope, (
             ("粉丝可见", self.ai_followers_var),
             ("好友圈", self.ai_friends_var),
             ("仅自己可见", self.ai_private_var),
-        ):
-            button = ttk.Checkbutton(
-                ai_scope_row,
-                text=text,
-                variable=variable,
-                command=self._update_content_controls,
-            )
-            button.pack(side="left", padx=(0, 12))
-            self.ai_visibility_buttons.append(button)
-
-        ttk.Label(
-            content_card,
-            text=(
-                "限制可见内容可能属于不同受众语境。AI 分析版默认仅包含公开微博；"
-                "完整归档仍保存本次登录会话返回的全部记录。"
-            ),
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(6, 0))
-
-        content_detail = ttk.Frame(content_card)
-        content_detail.pack(fill="x", pady=(8, 0))
-        ttk.Label(
-            content_detail,
-            textvariable=self.content_summary_var,
-            style="Muted.TLabel",
-        ).pack(side="left", fill="x", expand=True)
-        self.custom_settings_btn = ttk.Button(
-            content_detail,
-            text="设置…",
-            style="Quiet.TButton",
-            command=self._open_custom_settings,
+        ))
+        self.visibility_warning = ttk.Label(
+            fields, style="Warning.TLabel", wraplength=560,
         )
-        self.custom_settings_btn.pack(side="right", padx=(8, 0))
+        self.output_hint = ttk.Label(
+            fields, textvariable=self.content_summary_var, style="Muted.TLabel", wraplength=560,
+            justify="left",
+        )
+        self.output_hint.pack(anchor="w", pady=(6, 0))
 
-        # Save location
-        self._section_label("保存位置")
-        output_card = ttk.Frame(self.settings_frame, style="Card.TFrame", padding=12)
-        output_card.pack(fill="x", pady=(4, 14))
-        output_row = ttk.Frame(output_card)
-        output_row.pack(fill="x")
-        self.output_entry = ttk.Entry(output_row, textvariable=self.output_var)
-        self.output_entry.pack(side="left", fill="x", expand=True)
+        output = self._form_row("保存位置")
         self.output_choose_btn = ttk.Button(
-            output_row,
-            text="选择文件夹",
-            style="Quiet.TButton",
-            command=self.choose_output,
+            output, text="选择文件夹", style="Quiet.TButton", command=self.choose_output,
         )
-        self.output_choose_btn.pack(side="left", padx=(8, 0))
+        self.output_choose_btn.pack(side="right", padx=(8, 0))
+        self.output_entry = ttk.Entry(output, textvariable=self.output_var)
+        self.output_entry.pack(side="left", fill="x", expand=True)
 
-        # Actions
-        actions = ttk.Frame(self.footer_frame)
-        actions.pack(fill="x", pady=(2, 10))
+    def _build_footer(self):
+        actions = ttk.Frame(self.footer_frame, style="Shell.TFrame")
+        actions.pack(fill="x", pady=(12, 12))
         self.trial_btn = ttk.Button(
-            actions,
-            text="测试导出",
-            style="Quiet.TButton",
+            actions, text="测试导出", style="Quiet.TButton",
             command=lambda: self.start_export(trial=True),
         )
         self.trial_btn.pack(side="left")
         self.trial_hint_label = ttk.Label(
-            actions,
-            text=f"快速验证 · 最近 {TEST_EXPORT_LIMIT} 条",
-            style="Muted.TLabel",
+            actions, text=f"快速验证 · 最近 {TEST_EXPORT_LIMIT} 条", style="Hint.TLabel",
         )
         self.trial_hint_label.pack(side="left", padx=(10, 0))
-
-        self.stop_btn = ttk.Button(
-            actions,
-            text="停止",
-            style="Quiet.TButton",
-            command=self.stop_current,
-            state="disabled",
-        )
-        self.stop_btn.pack(side="left", padx=(8, 0))
-
         self.export_btn = ttk.Button(
-            actions,
-            text="开始导出 →",
-            style="Primary.TButton",
+            actions, text="开始导出 →", style="Primary.TButton",
             command=lambda: self.start_export(trial=False),
         )
         self.export_btn.pack(side="right")
-        self.image_backup_btn = ttk.Button(
-            actions, text="图片备份…", style="Quiet.TButton",
-            command=lambda: open_image_window(self),
+        self.stop_btn = ttk.Button(
+            actions, text="停止", style="Quiet.TButton", command=self.stop_current, state="disabled",
         )
-        self.image_backup_btn.pack(side="right", padx=(0, 8))
-        self.offline_tools_btn = ttk.Button(
-            actions,
-            text="离线缓存…",
-            style="Quiet.TButton",
-            command=self._open_offline_tools_dialog,
-        )
-        self.offline_tools_btn.pack(side="right", padx=(0, 8))
+        self.stop_btn.pack(side="right", padx=(0, 8))
 
-        # Status
-        status_card = ttk.Frame(self.footer_frame, style="Card.TFrame", padding=12)
-        status_card.pack(fill="x")
-        status_top = ttk.Frame(status_card)
-        status_top.pack(fill="x")
-        ttk.Label(status_top, textvariable=self.status_var, style="Status.TLabel").pack(side="left")
+        status = ttk.Frame(self.footer_frame, padding=(16, 11))
+        status.pack(fill="x")
         self.details_btn = ttk.Button(
-            status_top,
-            text="运行详情 ›",
-            style="Quiet.TButton",
-            command=self.toggle_logs,
+            status, text="运行详情 ›", style="Quiet.TButton", command=self.toggle_logs,
         )
-        self.details_btn.pack(side="right")
-
-        activity_row = ttk.Frame(status_card)
-        activity_row.pack(fill="x", pady=(9, 6))
-        self.activity = ActivityIndicator(activity_row)
+        self.details_btn.pack(side="right", padx=(12, 0))
+        left = ttk.Frame(status)
+        left.pack(side="left", fill="x", expand=True)
+        top = ttk.Frame(left)
+        top.pack(fill="x")
+        ttk.Label(top, textvariable=self.status_var, style="Status.TLabel").pack(side="left")
+        self.activity_row = ttk.Frame(left)
+        self.activity = ActivityIndicator(self.activity_row)
         self.activity.pack(side="left")
         self.activity_status_label = ttk.Label(
-            activity_row,
-            textvariable=self.activity_status_var,
-            style="Muted.TLabel",
+            self.activity_row, textvariable=self.activity_status_var, style="Muted.TLabel",
         )
-        self.activity_status_label.pack(side="left", padx=(10, 0))
+        self.activity_status_label.pack(side="left", padx=(12, 0))
         ttk.Label(
-            status_card,
-            textvariable=self.progress_detail_var,
-            style="Muted.TLabel",
-        ).pack(anchor="w")
+            left, textvariable=self.progress_detail_var, style="Muted.TLabel", wraplength=555, justify="left",
+        ).pack(anchor="w", pady=(3, 0))
 
         self.log_frame = ttk.Frame(self.root_frame)
         self.log_text = tk.Text(
-            self.log_frame,
-            height=12,
-            wrap="word",
-            font=("Consolas", 9),
-            state="disabled",
-            relief="flat",
+            self.log_frame, height=10, wrap="word", font=("Consolas", 9),
+            state="disabled", relief="flat", foreground="#29434a", padx=10, pady=6,
         )
-        scroll = ttk.Scrollbar(
-            self.log_frame,
-            orient="vertical",
-            command=self.log_text.yview,
-        )
+        scroll = ttk.Scrollbar(self.log_frame, orient="vertical", command=self.log_text.yview)
         self.log_text.configure(yscrollcommand=scroll.set)
         self.log_text.pack(side="left", fill="both", expand=True)
         scroll.pack(side="right", fill="y")
-
-        _scale_layout(self, self.ui_scale)
-        # The canvas asks for the full settings height, so a tall enough
-        # window looks exactly as it would without the scroll container.
-        self.settings_frame.update_idletasks()
-        self.settings_canvas.configure(
-            width=self.settings_frame.winfo_reqwidth(),
-            height=self.settings_frame.winfo_reqheight(),
-            scrollregion=(
-                0,
-                0,
-                self.settings_frame.winfo_reqwidth(),
-                self.settings_frame.winfo_reqheight(),
-            ),
-        )
-
-    def _section_label(self, text: str):
-        ttk.Label(self.settings_frame, text=text, style="Section.TLabel").pack(anchor="w")
-
-    def _on_settings_canvas_configure(self, event) -> None:
-        self.settings_canvas.itemconfigure(self._settings_window, width=event.width)
-        needed = self.settings_frame.winfo_reqheight() > event.height
-        shown = bool(self.settings_scroll.winfo_manager())
-        if needed and not shown:
-            self.settings_scroll.pack(side="right", fill="y", padx=(self._px(6), 0))
-        elif shown and not needed:
-            self.settings_scroll.pack_forget()
-            self.settings_canvas.yview_moveto(0)
-
-    def _on_settings_mousewheel(self, event) -> None:
-        if not self.settings_scroll.winfo_manager():
-            return
-        widget_path = str(event.widget)
-        if widget_path != str(self.settings_canvas) and not widget_path.startswith(
-            str(self.settings_frame)
-        ):
-            return
-        self.settings_canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
-
-    def _on_settings_focus_in(self, event) -> None:
-        if not self.settings_scroll.winfo_manager():
-            return
-        widget = event.widget
-        if not isinstance(widget, tk.Misc) or not str(widget).startswith(
-            str(self.settings_frame)
-        ):
-            return
-        try:
-            total_height = self.settings_frame.winfo_height()
-            canvas_height = self.settings_canvas.winfo_height()
-            if total_height <= canvas_height or total_height <= 0:
-                return
-            widget_top = widget.winfo_rooty() - self.settings_frame.winfo_rooty()
-            widget_bottom = widget_top + widget.winfo_height()
-            first, last = self.settings_canvas.yview()
-            view_top = first * total_height
-            view_bottom = last * total_height
-            if widget_top < view_top:
-                self.settings_canvas.yview_moveto(max(0.0, widget_top / total_height))
-            elif widget_bottom > view_bottom:
-                self.settings_canvas.yview_moveto(
-                    min(1.0, (widget_bottom - canvas_height) / total_height)
-                )
-        except tk.TclError:
-            pass
 
     def _place_initial_window(self, wanted_height: int) -> None:
         """Fit the first window into the current monitor's usable area."""
@@ -1376,23 +759,21 @@ class App(tk.Tk):
         child.update_idletasks()
         work_left, work_top, work_right, work_bottom = self._current_monitor_work_area()
         width, height, x, y = _centered_child_geometry(
-            self.winfo_rootx(),
-            self.winfo_rooty(),
-            self.winfo_width(),
-            self.winfo_height(),
+            child.master.winfo_rootx(),
+            child.master.winfo_rooty(),
+            child.master.winfo_width(),
+            child.master.winfo_height(),
             max(self._px(minimum_width), child.winfo_reqwidth()),
             max(self._px(minimum_height), child.winfo_reqheight()),
             work_left,
             work_top,
             work_right,
-            work_bottom,
+            work_bottom - self._px(WINDOW_FRAME_ALLOWANCE),
         )
         child.geometry(_geometry_spec(width, height, x, y))
         child.deiconify()
 
-    def _select_range_mode(
-        self, mode: RangeMode, entry: ttk.Entry | None = None
-    ) -> None:
+    def _select_range_mode(self, mode: RangeMode) -> None:
         if self.tasks.state in (
             TaskState.AUTHENTICATING,
             TaskState.FETCHING,
@@ -1401,11 +782,10 @@ class App(tk.Tk):
             return
         self.range_mode_var.set(mode.value)
         self._update_range_controls()
-        if entry is not None:
-            try:
-                entry.focus_set()
-            except tk.TclError:
-                pass
+        if mode is RangeMode.RECENT:
+            self.recent_entry.focus_set()
+        elif mode is RangeMode.SINCE:
+            self.since_entry.focus_set()
 
     def _update_range_controls(self):
         mode = self.range_mode_var.get()
@@ -1416,49 +796,47 @@ class App(tk.Tk):
             state="normal" if mode == RangeMode.SINCE.value else "disabled"
         )
         if mode == RangeMode.ALL.value:
-            self.range_hint_var.set("默认：抓取当前接口能访问到的全部微博。")
+            self.range_hint_var.set("保存当前登录账号可以访问的全部微博。")
         elif mode == RangeMode.RECENT.value:
-            self.range_hint_var.set("按新→旧抓取，达到指定条数后立即停止。")
+            self.range_hint_var.set("从最新微博开始，达到指定条数后停止。")
         else:
-            self.range_hint_var.set("按新→旧抓取，确认进入起始日期以前后停止；置顶旧微博不会触发提前结束。")
+            self.range_hint_var.set("包含起始日当天的微博。置顶的旧微博不会提前结束抓取。")
 
     def _update_content_controls(self):
-        selected = []
-        if self.ai_output_var.get():
-            extra_visibility = []
-            if self.ai_followers_var.get():
-                extra_visibility.append("粉丝可见")
-            if self.ai_friends_var.get():
-                extra_visibility.append("好友圈")
-            if self.ai_private_var.get():
-                extra_visibility.append("仅自己可见")
-            ai_scope = "公开"
-            if extra_visibility:
-                ai_scope += "+" + "+".join(extra_visibility)
-            selected.append(f"AI 分析版（{ai_scope}）")
-        if self.full_output_var.get():
-            selected.append("完整归档")
-        if self.custom_output_var.get():
-            selected.append(
-                "自定义："
-                + options_summary(self.custom_options)
-                + " · "
-                + filter_summary(self.custom_filter)
-            )
-        self.content_summary_var.set(
-            "；".join(selected) if selected else "请至少选择一种输出。"
-        )
+        ai = self.ai_output_var.get()
+        custom = self.custom_output_var.get()
+        full = self.full_output_var.get()
+        hints = []
+        restricted = []
+        if ai and len(self._ai_visibility().included_states) > 1:
+            restricted.append("AI 分析版")
+        if custom and self.custom_options.layout is ExportLayout.AI and (
+            not self.custom_filter.visibility_filter_enabled
+            or self.custom_filter.visibilities != {VisibilityState.PUBLIC}
+        ):
+            restricted.append("自定义 AI 排版")
+        if restricted:
+            self.visibility_warning.configure(text="、".join(restricted) + "可能包含非公开微博，分享前请检查。")
+            self.visibility_warning.pack(anchor="w", before=self.output_hint, pady=(self._px(5), 0))
+        else:
+            self.visibility_warning.pack_forget()
+        if custom:
+            hints.append(f"自定义 · {options_summary(self.custom_options)} · {filter_summary(self.custom_filter)}")
+        elif full:
+            hints.append("完整归档保留本次获取的全部记录，不受 AI 范围影响。")
+        elif ai:
+            hints.append("AI 分析版会分别标记本人文字、转发链和转发原文。")
+        if not hints:
+            hints.append("请至少选择一种输出。")
+        self.content_summary_var.set("\n".join(hints))
+        self.output_hint.configure(style="Muted.TLabel" if ai or full or custom else "Warning.TLabel")
 
         running = self.tasks.state in (
-            TaskState.AUTHENTICATING,
-            TaskState.FETCHING,
-            TaskState.EXPORTING,
+            TaskState.AUTHENTICATING, TaskState.FETCHING, TaskState.EXPORTING,
         )
-        state = "normal" if self.custom_output_var.get() and not running else "disabled"
-        self.custom_settings_btn.configure(state=state)
-        ai_state = "normal" if self.ai_output_var.get() and not running else "disabled"
+        self.custom_settings_btn.configure(state="normal" if custom and not running else "disabled")
         for button in self.ai_visibility_buttons:
-            button.configure(state=ai_state)
+            button.configure(state="normal" if ai and not running else "disabled")
 
     def _open_custom_settings(self):
         current = self.custom_options
@@ -1474,44 +852,10 @@ class App(tk.Tk):
 
         actions = ttk.Frame(outer)
         actions.pack(side="bottom", fill="x", pady=(16, 0))
-        for column in range(2):
-            actions.columnconfigure(column, weight=1, uniform="custom_actions")
 
-        scroll_row = ttk.Frame(outer)
-        scroll_row.pack(side="top", fill="both", expand=True)
-        surface_bg = ttk.Style(win).lookup("TFrame", "background")
-        canvas_kwargs = {"highlightthickness": 0, "borderwidth": 0}
-        if surface_bg:
-            canvas_kwargs["background"] = surface_bg
-        canvas = tk.Canvas(scroll_row, **canvas_kwargs)
-        scrollbar = ttk.Scrollbar(
-            scroll_row, orient="vertical", command=canvas.yview
-        )
-        canvas.configure(yscrollcommand=scrollbar.set)
-        scrollbar.pack(side="right", fill="y")
-        canvas.pack(side="left", fill="both", expand=True)
-
-        body = ttk.Frame(canvas, padding=(0, 0, 8, 0))
-        body_window = canvas.create_window((0, 0), window=body, anchor="nw")
-
-        def sync_scrollregion(_event=None):
-            canvas.configure(scrollregion=canvas.bbox("all"))
-
-        def sync_canvas_width(event):
-            canvas.itemconfigure(body_window, width=event.width)
-
-        def on_mousewheel(event):
-            if not canvas.winfo_exists():
-                return
-            delta = -int(event.delta / 120) if event.delta else 0
-            if delta == 0 and event.delta:
-                delta = -1 if event.delta > 0 else 1
-            if delta:
-                canvas.yview_scroll(delta, "units")
-
-        body.bind("<Configure>", sync_scrollregion, add="+")
-        canvas.bind("<Configure>", sync_canvas_width, add="+")
-        win.bind("<MouseWheel>", on_mousewheel, add="+")
+        form = ScrollableBody(outer)
+        form.pack(fill="both", expand=True)
+        body = form.content
 
         layout_var = tk.StringVar(value=current.layout.value)
         source_var = tk.BooleanVar(value=current.include_source)
@@ -1540,41 +884,29 @@ class App(tk.Tk):
             value=current_filter.end_date.isoformat() if current_filter.end_date else ""
         )
 
-        ttk.Label(body, text="排版", style="Section.TLabel").pack(anchor="w")
-        layout_row = ttk.Frame(body)
-        layout_row.pack(fill="x", pady=(4, 12))
-        ttk.Radiobutton(
-            layout_row,
-            text="完整",
-            variable=layout_var,
-            value=ExportLayout.FULL.value,
-        ).pack(side="left")
-        ttk.Radiobutton(
-            layout_row,
-            text="AI 分析版",
-            variable=layout_var,
-            value=ExportLayout.AI.value,
-        ).pack(side="left", padx=(18, 0))
+        top = ttk.Frame(body)
+        top.pack(fill="x")
+        layout = ttk.Frame(top)
+        layout.pack(side="left", fill="x", expand=True)
+        ttk.Label(layout, text="排版", style="Section.TLabel").pack(anchor="w")
+        layout_row = ttk.Frame(layout)
+        layout_row.pack(fill="x", pady=(4, 0))
+        for label, value in (("完整", ExportLayout.FULL), ("AI 分析版", ExportLayout.AI)):
+            ttk.Radiobutton(layout_row, text=label, variable=layout_var, value=value.value).pack(
+                side="left", padx=(0, 16)
+            )
 
-        ttk.Label(body, text="内容类型", style="Section.TLabel").pack(
-            anchor="w", pady=(12, 0)
-        )
-        type_row = ttk.Frame(body)
+        types = ttk.Frame(top)
+        types.pack(side="left", fill="x", expand=True)
+        ttk.Label(types, text="内容类型", style="Section.TLabel").pack(anchor="w")
+        type_row = ttk.Frame(types)
         type_row.pack(fill="x", pady=(4, 0))
         ttk.Checkbutton(type_row, text="原创", variable=original_var).pack(side="left")
-        ttk.Checkbutton(type_row, text="转发", variable=repost_var).pack(
-            side="left", padx=(18, 0)
-        )
+        ttk.Checkbutton(type_row, text="转发", variable=repost_var).pack(side="left", padx=(16, 0))
 
-        ttk.Label(body, text="可见范围（可选）", style="Section.TLabel").pack(
-            anchor="w", pady=(12, 0)
-        )
-        visibility_enable = ttk.Checkbutton(
-            body,
-            text="按可见范围筛选",
-            variable=visibility_enabled_var,
-        )
-        visibility_enable.pack(anchor="w", pady=(4, 0))
+        ttk.Frame(body, height=1, style="Rule.TFrame").pack(fill="x", pady=(12, 10))
+        visibility_enable = ttk.Checkbutton(body, text="按可见范围筛选", variable=visibility_enabled_var)
+        visibility_enable.pack(anchor="w")
         visibility_row = ttk.Frame(body)
         visibility_row.pack(fill="x", pady=(4, 0))
         visibility_buttons = []
@@ -1600,29 +932,36 @@ class App(tk.Tk):
 
         visibility_enable.configure(command=update_visibility_controls)
         update_visibility_controls()
+        ttk.Label(
+            body, text="自定义筛选独立生效。未勾选时，各种排版都保留全部可见范围。",
+            style="Muted.TLabel",
+        ).pack(anchor="w", pady=(4, 0))
 
         ttk.Label(body, text="关键词（可选）", style="Section.TLabel").pack(
             anchor="w", pady=(12, 0)
         )
         keyword_text = tk.Text(
             body,
-            height=3,
+            height=2,
             width=52,
             wrap="word",
             font=("Microsoft YaHei UI", 9),
-            relief="solid",
-            borderwidth=1,
-            highlightthickness=0,
+            relief="flat",
+            borderwidth=0,
+            highlightthickness=1,
+            highlightbackground=ttk.Style(win).lookup("TEntry", "bordercolor"),
+            highlightcolor=ttk.Style(win).lookup("TEntry", "bordercolor", ("focus",)),
+            padx=self._px(6), pady=self._px(4),
         )
         keyword_text.pack(fill="x", pady=(4, 0))
         keyword_text.insert("1.0", "，".join(current_filter.keywords))
         ttk.Label(
             body,
-            text="多个关键词可用英文逗号、中文逗号或换行分隔；可直接输入 #话题#。",
+            text="可输入 #话题#，多个关键词用中英文逗号或换行分隔。",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
-        ttk.Label(body, text="二次日期筛选（可选）", style="Section.TLabel").pack(
+        ttk.Label(body, text="日期范围（可选）", style="Section.TLabel").pack(
             anchor="w", pady=(12, 0)
         )
         filter_date_row = ttk.Frame(body)
@@ -1641,36 +980,26 @@ class App(tk.Tk):
         ).pack(side="left", padx=(6, 0))
         ttk.Label(
             body,
-            text="格式 YYYY-MM-DD；只筛选本次已抓取记录，不会再次联网。",
+            text="格式 YYYY-MM-DD，留空不限。仅筛选已获取的记录。",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(4, 0))
 
-        ttk.Label(body, text="可选元数据", style="Section.TLabel").pack(anchor="w")
-        ttk.Checkbutton(body, text="来源 / 设备", variable=source_var).pack(anchor="w", pady=(4, 0))
-        ttk.Checkbutton(body, text="发布位置", variable=location_var).pack(anchor="w")
-        ttk.Checkbutton(body, text="转发 / 评论 / 点赞数量", variable=engagement_var).pack(anchor="w")
+        ttk.Frame(body, height=1, style="Rule.TFrame").pack(fill="x", pady=(12, 10))
+        ttk.Label(body, text="附加信息", style="Section.TLabel").pack(anchor="w")
+        metadata = ttk.Frame(body)
+        metadata.pack(fill="x", pady=(4, 0))
+        for label, variable in (
+            ("来源 / 设备", source_var), ("发布位置", location_var), ("转发 / 评论 / 点赞数量", engagement_var),
+        ):
+            ttk.Checkbutton(metadata, text=label, variable=variable).pack(side="left", padx=(0, 12))
 
-        ttk.Label(body, text="日期", style="Section.TLabel").pack(anchor="w", pady=(12, 0))
+        ttk.Label(body, text="日期格式", style="Section.TLabel").pack(anchor="w", pady=(12, 0))
         date_row = ttk.Frame(body)
         date_row.pack(fill="x", pady=(4, 0))
-        ttk.Radiobutton(
-            date_row,
-            text="YYYY-MM-DD HH:mm",
-            variable=date_var,
-            value=DateFormat.DATE_TIME_MINUTE.value,
-        ).pack(side="left")
-        ttk.Radiobutton(
-            date_row,
-            text="YYYY-MM-DD",
-            variable=date_var,
-            value=DateFormat.DATE_ONLY.value,
-        ).pack(side="left", padx=(18, 0))
-
-        ttk.Label(
-            body,
-            text="正文与日期属于核心归档信息，始终保留。",
-            style="Muted.TLabel",
-        ).pack(anchor="w", pady=(12, 0))
+        for label, value in (("YYYY-MM-DD HH:mm", DateFormat.DATE_TIME_MINUTE), ("YYYY-MM-DD", DateFormat.DATE_ONLY)):
+            ttk.Radiobutton(date_row, text=label, variable=date_var, value=value.value).pack(
+                side="left", padx=(0, 18)
+            )
 
         def save():
             def optional_date(raw: str, label: str) -> date | None:
@@ -1714,35 +1043,14 @@ class App(tk.Tk):
             self._save_preferences()
             win.destroy()
 
-        ttk.Button(
-            actions,
-            text="保存设置",
-            style="Primary.TButton",
-            command=save,
-        ).grid(row=0, column=0, sticky="ew", padx=4)
-        ttk.Button(
-            actions,
-            text="取消",
-            style="Primary.TButton",
-            command=win.destroy,
-        ).grid(
-            row=0,
-            column=1,
-            sticky="ew",
-            padx=4,
+        ttk.Label(actions, text="始终保留正文和日期。", style="Muted.TLabel").pack(side="left")
+        ttk.Button(actions, text="保存设置", style="Primary.TButton", command=save).pack(side="right")
+        ttk.Button(actions, text="取消", style="Quiet.TButton", command=win.destroy).pack(
+            side="right", padx=(0, 8)
         )
         win.bind("<Escape>", lambda _event: win.destroy(), add="+")
-        if not getattr(win, "_layout_scaled", False):
-            win._layout_scaled = True
-            _scale_layout(win, self.ui_scale)
-        win.update_idletasks()
-        canvas.configure(
-            width=body.winfo_reqwidth(),
-            height=body.winfo_reqheight(),
-        )
-        sync_scrollregion()
-        self._center_child_window(win)
-        win.grab_set()
+        self._center_child_window(win, minimum_width=500)
+        grab_modal(win)
 
     def _set_running(self, running: bool):
         for widget in (
@@ -1758,8 +1066,8 @@ class App(tk.Tk):
             self.login_btn,
             self.my_account_btn,
             self.clear_login_btn,
+            *self.range_buttons,
             *self.output_buttons,
-            *self.ai_visibility_buttons,
         ):
             try:
                 widget.configure(state="disabled" if running else "normal")
@@ -1772,8 +1080,10 @@ class App(tk.Tk):
 
         self.stop_btn.configure(state="normal" if running else "disabled")
         if running:
+            self.activity_row.pack(fill="x", pady=(self._px(6), 0))
             self.activity.start()
         else:
+            self.activity_row.pack_forget()
             self.activity.stop()
             self._stop_activity_timer()
 
@@ -1879,7 +1189,7 @@ class App(tk.Tk):
 
                 if kind == "update_available":
                     self.update_notice_label.configure(text=f"发现新版本 {payload}")
-                    self.update_notice_label.pack(anchor="e", pady=(self._px(2), 0))
+                    self.update_notice_label.pack(side="left", padx=(self._px(10), 0))
                     continue
 
                 # The central invariant: stale worker generations cannot mutate UI.
@@ -2067,7 +1377,7 @@ class App(tk.Tk):
                     else:
                         self.status_var.set("导出完成")
                         self.progress_detail_var.set("本次导出已完成并写入 Markdown。")
-                    self._show_completion(payload)
+                    self._show_completion(self, payload)
                     self.tasks.transition(TaskState.READY if has_saved_login() else TaskState.IDLE)
 
                 elif kind == "error":
@@ -2471,8 +1781,6 @@ class App(tk.Tk):
             saved_output = None
         else:
             saved_output = raw_output
-        recent_raw = self.recent_count_var.get().strip()
-        recent_count = recent_raw if recent_raw.isdigit() and int(recent_raw) > 0 else "1000"
         since_raw = self.since_date_var.get().strip()
         try:
             since_date = date.fromisoformat(since_raw).isoformat() if since_raw else ""
@@ -2481,7 +1789,7 @@ class App(tk.Tk):
         return UiPreferences(
             output_dir=saved_output,
             range_mode=self.range_mode_var.get(),
-            recent_count=recent_count,
+            recent_count=saved_recent_count(self.recent_count_var.get()),
             since_date=since_date,
             full_output=self.full_output_var.get(),
             ai_output=self.ai_output_var.get(),
@@ -2505,6 +1813,13 @@ class App(tk.Tk):
             self.output_var.set(folder)
             self._save_preferences()
 
+    def _ai_visibility(self) -> AIVisibilityOptions:
+        return AIVisibilityOptions(
+            include_followers=self.ai_followers_var.get(),
+            include_friends=self.ai_friends_var.get(),
+            include_private=self.ai_private_var.get(),
+        )
+
     def _selected_export_selections(self) -> tuple[ExportSelection, ...]:
         return build_export_selections(
             include_full=self.full_output_var.get(),
@@ -2512,11 +1827,7 @@ class App(tk.Tk):
             include_custom=self.custom_output_var.get(),
             custom_options=self.custom_options,
             custom_filter=self.custom_filter,
-            ai_visibility=AIVisibilityOptions(
-                include_followers=self.ai_followers_var.get(),
-                include_friends=self.ai_friends_var.get(),
-                include_private=self.ai_private_var.get(),
-            ),
+            ai_visibility=self._ai_visibility(),
         )
 
     def _prepare_target_output_dir(self, *, parent=None) -> tuple[Path, Path | None] | None:
@@ -2698,22 +2009,21 @@ class App(tk.Tk):
             else:
                 archive = fetched_archive
 
-            self._emit(generation, "phase_export", None)
-            try:
-                save_normalized_archive(archive)
-            except OSError as exc:
-                # The cache is never read back automatically without user intent;
-                # losing it must not cost the export.
-                self._worker_log(
-                    generation,
-                    f"本机规范化缓存未能保存，不影响 Markdown 导出：{exc}",
-                )
-            if cancel.is_set():
-                raise Cancelled("任务已取消。")
-
             def before_commit():
                 if cancel.is_set():
                     raise Cancelled("任务已取消。")
+
+            before_commit()
+            self._emit(generation, "phase_export", None)
+            if archive.fetch_range.mode is RangeMode.TRIAL:
+                self._worker_log(generation, "测试导出仅在该账号没有缓存时创建快照，已有缓存会保留。")
+            cache_error = None
+            try:
+                save_normalized_archive(archive, before_commit=before_commit)
+            except OSError as exc:
+                cache_error = redact_text(exc)
+                self._worker_log(generation, f"离线缓存保存失败，继续导出 Markdown：{cache_error}")
+            before_commit()
 
             outputs, failures, output_dir = render_export_selections(
                 archive,
@@ -2724,17 +2034,9 @@ class App(tk.Tk):
                 log_fn=lambda msg: self._worker_log(generation, msg),
             )
 
-            report = archive.report
-            summary = {
-                "archive": archive,
-                "profile": archive.profile,
-                "report": report,
-                "integrity": archive.integrity,
-                "count": len(archive.posts),
-                "outputs": outputs,
-                "failures": failures,
-                "output_dir": output_dir,
-            }
+            if cache_error is not None:
+                failures.insert(0, {"label": "离线缓存", "error": cache_error})
+            summary = export_summary(archive, outputs, failures, output_dir)
             self._emit(generation, "done", summary)
             terminal_sent = True
 
@@ -2821,174 +2123,102 @@ class App(tk.Tk):
 
     # -------------------- Completion / exit --------------------
 
-    def _show_completion(self, result: dict):
-        profile = result["profile"]
-        report = result["report"]
-        integrity: ArchiveIntegrity = result["integrity"]
-        outputs = result["outputs"]
-        failures = result["failures"]
-
-        termination = report.termination.label()
-
-        lines = [f"{profile.screen_name} · UID {profile.id}", f"{result['count']:,} 条微博"]
-        lines.extend(completion_integrity_lines(integrity))
-
-        if report.oldest_reached and report.newest_reached:
-            lines.append(
-                f"{report.oldest_reached:%Y-%m-%d} → {report.newest_reached:%Y-%m-%d}"
-            )
-
-        lines.extend(
-            [
-                f"抓取终止：{termination}",
-                f"页面：{report.pages_fetched} · HTTP 请求：{report.requests_made}",
-            ]
-        )
-
-        if (
-            report.termination is Termination.NATURAL
-            and report.profile_statuses_count is not None
-        ):
-            lines.append(
-                f"账号资料显示微博：{report.profile_statuses_count:,}（仅供参考，不等于可访问总量）"
-            )
-
-        lines.append("")
-        lines.append("已生成：")
-        for output in outputs:
-            stats = output["stats"]
-            output_line = (
-                f"{output['label']}：{stats['count']:,} 条 · "
-                f"{stats['output_bytes'] / 1024:.1f} KB"
-            )
-            if "estimated_tokens" in stats:
-                output_line += " · " + ai_size_text(stats)
-            filter_report: CustomFilterReport | None = output.get("filter_report")
-            if filter_report is not None:
-                output_line += " · " + filter_report_notice(filter_report)
-            visibility_report = output.get("visibility_report")
-            if visibility_report is not None:
-                output_line += (
-                    f" · 可见范围匹配 {visibility_report.matched_count} / "
-                    f"本次抓取 {visibility_report.fetched_count}"
-                )
-                if visibility_report.unknown_excluded_count:
-                    output_line += (
-                        f"；{visibility_report.unknown_excluded_count} 条可见范围未知，未纳入"
-                    )
-            lines.append(output_line)
-            lines.append(f"  {output['path'].name}")
-
-        if failures:
-            lines.append("")
-            lines.append("未生成：")
-            for failure in failures:
-                lines.append(f"{failure['label']}：{failure['error']}")
-
-        win = tk.Toplevel(self)
+    def _show_completion(self, parent, result: dict):
+        archive = result["archive"]
+        profile, report, integrity = archive.profile, archive.report, archive.integrity
+        outputs, failures = result["outputs"], result["failures"]
+        win = tk.Toplevel(parent)
         win.withdraw()
         win.title("导出完成")
-        win.transient(self)
-        win.resizable(False, False)
-
-        body = ttk.Frame(win, padding=20)
+        win.transient(parent)
+        body = ttk.Frame(win, padding=18)
         body.pack(fill="both", expand=True)
+        header = ttk.Frame(body)
+        header.pack(fill="x")
+        title = "导出完成"
+        if failures:
+            title += " · 部分输出失败"
+        elif integrity.incomplete_records:
+            title += " · 有不完整记录"
+        ttk.Label(header, text=title, style="DialogTitle.TLabel").pack(side="left")
         ttk.Label(
-            body,
-            text=(
-                "✓ 导出完成（部分输出失败）"
-                if failures
-                else (
-                    "✓ 导出完成（含完整性提醒）"
-                    if integrity.incomplete_records
-                    else "✓ 导出完成"
-                )
-            ),
-            font=("Microsoft YaHei UI", 15, "bold"),
-        ).pack(anchor="w")
-        ttk.Label(
-            body,
-            text="\n".join(lines),
-            justify="left",
-            wraplength=560,
-        ).pack(anchor="w", pady=(10, 0))
+            header, text=f"{len(archive.posts):,} 条微博  ·  已生成 {len(outputs)} 个文件",
+            style="Status.TLabel",
+        ).pack(side="right")
+
+        footer = ttk.Frame(body)
+        footer.pack(side="bottom", fill="x", pady=(12, 0))
+        details = ScrollableBody(body)
+        details.pack(fill="both", expand=True)
+        content = details.content
+        account = f"{profile.screen_name}  ·  UID {profile.id}"
+        if report.oldest_reached and report.newest_reached:
+            account += f"  ·  {report.oldest_reached:%Y-%m-%d} 至 {report.newest_reached:%Y-%m-%d}"
+        ttk.Label(content, text=account, wraplength=570).pack(anchor="w", pady=(8, 2))
+        history = (
+            f"{report.termination.label()}  ·  {report.pages_fetched:,} 页"
+            f"  ·  {report.requests_made:,} 次 HTTP 请求"
+        )
+        if report.termination is Termination.NATURAL and report.profile_statuses_count is not None:
+            history += f"\n账号资料显示 {report.profile_statuses_count:,} 条微博，仅供参考。"
+        ttk.Label(content, text=history, style="Muted.TLabel", wraplength=570).pack(anchor="w")
+
+        warnings = [f"{item['label']}未保存  ·  {item['error']}" for item in failures]
+        warnings.extend(completion_integrity_lines(integrity))
+        if warnings:
+            ttk.Label(
+                content, text="\n".join(warnings), style="Warning.TLabel", wraplength=570, justify="left",
+            ).pack(anchor="w", pady=(8, 0))
+
         def launch(target: Path):
             ok, error = launch_with_system(target)
             if not ok:
                 messagebox.showerror("无法打开", error, parent=win)
 
-        variant_outputs = [
-            output
-            for output in outputs
-            if output.get("variant_source") and "estimated_tokens" in output["stats"]
-        ]
-        archive_obj = result.get("archive")
-        if variant_outputs or archive_obj is not None:
-            smaller = ttk.Frame(body)
-            smaller.pack(fill="x", pady=(14, 0))
-            if variant_outputs:
-                variant_arg = (
-                    variant_outputs[0]
-                    if len(variant_outputs) == 1
-                    else variant_outputs
-                )
-                ttk.Button(
-                    smaller,
-                    text="生成更小的 AI 版…",
-                    style="Quiet.TButton",
-                    command=lambda: self._open_ai_variant_dialog(win, variant_arg),
-                ).pack(side="left", padx=(0, 8))
-            if archive_obj is not None:
-                default_bundle_dir = result.get("output_dir") or outputs[0]["path"].parent
-                ttk.Button(
-                    smaller,
-                    text="导出 JSON / HTML 图文版…",
-                    style="Quiet.TButton",
-                    command=lambda: self._open_bundle_export_dialog(
-                        win, archive_obj, default_output_dir=default_bundle_dir
-                    ),
-                ).pack(side="left")
-            if variant_outputs:
-                ttk.Label(
-                    smaller,
-                    text="均直接基于本次抓取结果生成，不会重新联网。",
-                    style="Muted.TLabel",
-                ).pack(side="left", padx=(10, 0))
-
-        actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(18, 0))
-        action_count = len(outputs) + 2
-        for column in range(action_count):
-            actions.columnconfigure(column, weight=1, uniform="completion_actions")
-
-        for index, output in enumerate(outputs):
-            path = output["path"]
-            text = "打开文件" if len(outputs) == 1 else f"打开{output['label']}"
+        for output in outputs:
+            path, stats = output["path"], output["stats"]
+            ttk.Frame(content, height=1, style="Rule.TFrame").pack(fill="x", pady=(12, 10))
+            row = ttk.Frame(content)
+            row.pack(fill="x")
             ttk.Button(
-                actions,
-                text=text,
-                style="CompletionAction.TButton",
+                row, text="打开文件", style="Quiet.TButton",
                 command=lambda target=path: launch(target),
-            ).grid(row=0, column=index, sticky="ew", padx=4)
+            ).pack(side="right", padx=(10, 0))
+            summary = f"{output['label']}  ·  {stats['count']:,} 条  ·  {stats['output_bytes'] / 1024:.1f} KB"
+            ttk.Label(row, text=summary, style="Section.TLabel").pack(anchor="w")
+            notes = [path.name]
+            if "estimated_tokens" in stats:
+                notes.append(ai_size_text(stats))
+            if output["filter_report"] is not None:
+                notes.append(filter_report_notice(output["filter_report"]))
+            visibility = output["visibility_report"]
+            if visibility is not None and visibility.matched_count < visibility.fetched_count:
+                scope = f"可见范围匹配 {visibility.matched_count:,} / {visibility.fetched_count:,} 条"
+                if visibility.unknown_excluded_count:
+                    scope += f"，已排除 {visibility.unknown_excluded_count:,} 条可见范围未知的记录"
+                notes.append(scope)
+            ttk.Label(
+                row, text="\n".join(notes), style="Muted.TLabel", wraplength=460, justify="left",
+            ).pack(anchor="w", pady=(2, 0))
+
+        variants = [item for item in outputs if item["variant_source"]]
+        if variants:
+            ttk.Button(
+                footer, text="生成更小的 AI 版…", style="Quiet.TButton",
+                command=lambda: self._open_ai_variant_dialog(win, variants),
+            ).pack(side="left", padx=(0, 8))
         ttk.Button(
-            actions,
-            text="打开归档文件夹",
-            style="CompletionAction.TButton",
-            command=lambda: launch(outputs[0]["path"].parent),
-        ).grid(row=0, column=len(outputs), sticky="ew", padx=4)
+            footer, text="导出 JSON / HTML 图文版…", style="Quiet.TButton",
+            command=lambda: open_bundle_export_dialog(self, win, archive, default_output_dir=result["output_dir"]),
+        ).pack(side="left")
+        ttk.Button(footer, text="关闭", style="Quiet.TButton", command=win.destroy).pack(side="right")
         ttk.Button(
-            actions,
-            text="关闭",
-            style="CompletionAction.TButton",
-            command=win.destroy,
-        ).grid(
-            row=0,
-            column=len(outputs) + 1,
-            sticky="ew",
-            padx=4,
-        )
+            footer, text="打开归档文件夹", style="Primary.TButton",
+            command=lambda: launch(result["output_dir"]),
+        ).pack(side="right", padx=(12, 8))
         win.bind("<Escape>", lambda _event: win.destroy(), add="+")
-        self._center_child_window(win)
+        self._center_child_window(win, minimum_width=650)
+        win.minsize(footer.winfo_reqwidth() + self._px(36), self._px(225))
 
     def _open_ai_variant_dialog(self, parent, output: dict | list[dict]) -> None:
         candidates = list(output) if isinstance(output, (list, tuple)) else [output]
@@ -2996,23 +2226,33 @@ class App(tk.Tk):
         current_output = candidates[0]
         win = tk.Toplevel(parent)
         win.withdraw()
-        win.title("生成更小的 AI 版")
+        win.title("AI 分卷与精简")
         win.transient(parent)
         win.resizable(False, False)
 
-        body = ttk.Frame(win, padding=18)
-        body.pack(fill="both", expand=True)
+        outer = ttk.Frame(win, padding=18)
+        outer.pack(fill="both", expand=True)
+        actions = ttk.Frame(outer)
+        actions.pack(side="bottom", fill="x", pady=(14, 0))
+        form = ScrollableBody(outer)
+        form.pack(fill="both", expand=True)
+        body = form.content
         choices = []
-        size_var = tk.StringVar(
-            value=f"当前 {current_output['label']}：{ai_size_text(current_output['stats'])}"
-        )
+        size_label = ttk.Label(body, style="Section.TLabel", wraplength=440)
+
+        def output_folder(item):
+            return item["output_dir"] if "output_dir" in item else item["path"].parent
+
+        def clear_result(*_args):
+            latest_generated_paths.clear()
+            result_var.set("")
+            open_file_btn.configure(text="打开文件", state="disabled")
 
         def select_candidate():
             nonlocal current_output
             current_output = candidates[selected_index_var.get()]
-            size_var.set(
-                f"当前 {current_output['label']}：{ai_size_text(current_output['stats'])}"
-            )
+            size_label.configure(text=f"{current_output['label']} · {ai_size_text(current_output['stats'])}")
+            clear_result()
 
         if len(candidates) > 1:
             ttk.Label(body, text="基于以下输出生成", style="Section.TLabel").pack(
@@ -3031,13 +2271,10 @@ class App(tk.Tk):
                 btn.pack(side="left", padx=(0, 16))
                 choices.append(btn)
 
+        size_label.pack(anchor="w")
         ttk.Label(
             body,
-            textvariable=size_var,
-        ).pack(anchor="w")
-        ttk.Label(
-            body,
-            text="token 数只是粗略估计，不同模型的实际计数不同。",
+            text="不同模型的实际 token 数会有差异。",
             style="Muted.TLabel",
         ).pack(anchor="w", pady=(2, 0))
 
@@ -3093,8 +2330,8 @@ class App(tk.Tk):
         ttk.Label(
             body,
             text=(
-                "顶层文字、转发链和经 UID 确认的本人原文完整保留；未知身份原文仍按设置处理。"
-                "优先按月份拆分，单月过大时按记录拆分；单条过大时完整保留并标注。"
+                "完整保留微博正文、转发时的评论、转发链和经 UID 确认的本人原文。身份未知的原文按所选方式处理。"
+                "分卷优先按月。每卷的说明和统计也占字符，上限过小可能一条一卷。单条超限会保留并标注。"
             ),
             style="Muted.TLabel",
             wraplength=440,
@@ -3109,16 +2346,10 @@ class App(tk.Tk):
             justify="left",
         ).pack(anchor="w", pady=(12, 0))
 
-        actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(14, 0))
-        results_queue = queue.Queue()
-        cancel = threading.Event()
-        running = False
-        poll_id = None
         latest_generated_paths: list[Path] = []
 
         def sync_custom_part_state(*_args):
-            if not running and part_var.get() == "custom":
+            if not task.running and part_var.get() == "custom":
                 custom_part_entry.configure(state="normal")
             else:
                 custom_part_entry.configure(state="disabled")
@@ -3128,119 +2359,77 @@ class App(tk.Tk):
         custom_part_entry.bind(
             "<Button-1>",
             lambda _event: (part_var.set("custom"), sync_custom_part_state())
-            if not running
+            if not task.running
             else None,
             add="+",
         )
 
-        def check_cancelled():
-            if cancel.is_set():
-                raise Cancelled("窗口已关闭，后续生成已取消。")
-
-        def destroyed(event):
-            nonlocal poll_id
-            if event.widget is not win:
-                return
-            cancel.set()
-            if poll_id is not None:
-                win.after_cancel(poll_id)
-                poll_id = None
-
-        win.bind("<Destroy>", destroyed, add="+")
-
-        def poll_result():
-            nonlocal running, poll_id
-            poll_id = None
-            try:
-                kind, payload = results_queue.get_nowait()
-            except queue.Empty:
-                poll_id = win.after(100, poll_result)
-                return
-            running = False
-            for button in [generate_btn, *choices]:
-                button.configure(state="normal")
+        def set_busy(active):
+            state = "disabled" if active else "normal"
+            for button in [generate_btn, open_btn, *choices]:
+                button.configure(state=state)
             sync_custom_part_state()
-            if kind == "error":
-                latest_generated_paths.clear()
-                result_var.set("生成失败；如已有部分文件生成，将保留在归档文件夹。")
-                messagebox.showerror("生成失败", payload, parent=win)
-                open_file_btn.configure(text="打开文件", state="disabled")
-            else:
-                latest_generated_paths[:] = [path for path, _ in payload]
-                result_var.set("已生成：\n" + ai_variant_summary(payload))
-                if latest_generated_paths:
-                    open_file_btn.configure(
-                        text="打开第 1 卷" if len(latest_generated_paths) > 1 else "打开文件",
-                        state="normal",
-                    )
-                else:
-                    open_file_btn.configure(text="打开文件", state="disabled")
-            open_btn.configure(state="normal")
+
+        task = DialogTask(win, set_busy)
+
+        def generated(results):
+            latest_generated_paths[:] = [path for path, _ in results]
+            result_var.set("已生成：\n" + ai_variant_summary(results))
+            open_file_btn.configure(
+                text="打开第 1 卷" if len(results) > 1 else "打开文件", state="normal",
+            )
             self._center_child_window(win)
+            form.canvas.yview_moveto(1)
+
+        def failed(detail):
+            result_var.set("生成失败。已生成的文件会保留在归档文件夹。")
+            self._center_child_window(win)
+            form.canvas.yview_moveto(1)
+            messagebox.showerror("生成失败", detail, parent=win)
 
         def generate():
-            nonlocal running, poll_id
-            if running:
-                return
             limit = None if limit_var.get() == "full" else int(limit_var.get())
             if part_var.get() == "none":
                 part_chars = None
             elif part_var.get() == "custom":
                 raw_part = custom_part_var.get().strip()
-                if not raw_part.isdigit() or int(raw_part) < 2000:
+                try:
+                    part_chars = int(raw_part) if raw_part.isdecimal() else 0
+                except ValueError:
+                    part_chars = 0
+                if part_chars < 2000:
                     messagebox.showwarning(
                         "拆分数设置有误",
                         "请输入不少于 2000 的整数字符上限。",
                         parent=win,
                     )
                     return
-                part_chars = int(raw_part)
             else:
                 part_chars = int(part_var.get())
-            if limit is None and part_chars is None:
+            if limit is None and part_chars is None and "path" in current_output:
                 messagebox.showinfo(
                     "无需生成",
                     "当前选择与已经导出的文件相同。",
                     parent=win,
                 )
                 return
-            running = True
-            latest_generated_paths.clear()
-            for button in [generate_btn, open_btn, open_file_btn, *choices]:
-                button.configure(state="disabled")
-            sync_custom_part_state()
-            result_var.set("正在生成…关闭此窗口可停止后续生成，已生成文件会保留。")
+            clear_result()
+            result_var.set("正在生成…关闭窗口会取消后续写入，已生成文件会保留。")
+            target = current_output
+            source = target["variant_source"]
+            folder = output_folder(target)
 
-            target_output = current_output
-            target_source = target_output["variant_source"]
+            def work(check_cancelled):
+                return export_ai_variant(
+                    source["archive"], folder, target["options"], source["filename_suffix"],
+                    source_body_limit=limit, max_part_chars=part_chars,
+                    selection_notice=source["selection_notice"],
+                    visibility_scope=source["visibility_scope"],
+                    unknown_visibility_excluded_count=source["unknown_visibility_excluded_count"],
+                    before_commit=check_cancelled,
+                )
 
-            def worker():
-                try:
-                    results = export_ai_variant(
-                        target_source["archive"], target_output["path"].parent, target_output["options"],
-                        target_source["filename_suffix"], source_body_limit=limit,
-                        max_part_chars=part_chars, selection_notice=target_source["selection_notice"],
-                        visibility_scope=target_source["visibility_scope"],
-                        unknown_visibility_excluded_count=target_source["unknown_visibility_excluded_count"],
-                        before_commit=check_cancelled,
-                    )
-                except Cancelled:
-                    return
-                except Exception as exc:
-                    detail = redact_text(exc)
-                    if not isinstance(exc, OSError):
-                        detail += "\n详细错误日志：\n" + save_detailed_error("AI 精简导出", exc)
-                    results_queue.put(("error", detail))
-                else:
-                    results_queue.put(("done", results))
-
-            # No Tk calls from this thread. On window/app destruction, cancellation
-            # stops future commits; a non-daemon worker can clean up its temporary file.
-            try:
-                threading.Thread(target=worker, daemon=False).start()
-            except Exception as exc:
-                results_queue.put(("error", redact_text(exc)))
-            poll_id = win.after(100, poll_result)
+            task.start(work, generated, failed)
 
         generate_btn = ttk.Button(
             actions,
@@ -3255,8 +2444,9 @@ class App(tk.Tk):
             style="Quiet.TButton",
             command=win.destroy,
         ).pack(side="right", padx=(0, 8))
+
         def open_output_dir():
-            ok, error = launch_with_system(current_output["path"].parent)
+            ok, error = launch_with_system(output_folder(current_output))
             if not ok:
                 messagebox.showerror("无法打开", error, parent=win)
 
@@ -3283,525 +2473,11 @@ class App(tk.Tk):
             command=open_first_file,
         )
         open_file_btn.pack(side="left", padx=(8, 0))
+        select_candidate()
+        for setting in (limit_var, part_var, custom_part_var):
+            setting.trace_add("write", clear_result)
         win.bind("<Escape>", lambda _event: win.destroy(), add="+")
         self._center_child_window(win)
-
-    def _build_offline_variant_output(
-        self,
-        archive: Archive,
-        output_dir: Path,
-    ) -> dict:
-        vis = AIVisibilityOptions(
-            include_followers=self.ai_followers_var.get(),
-            include_friends=self.ai_friends_var.get(),
-            include_private=self.ai_private_var.get(),
-        )
-        visibility_states = vis.included_states
-        filtered_archive, vis_report = filter_archive_visibility(
-            archive, visibility_states
-        )
-        ai_options = ExportOptions(layout=ExportLayout.AI)
-        text, _username, stats = render_ai_markdown(filtered_archive, ai_options)
-        summary_stats = dict(stats)
-        summary_stats.setdefault("output_chars", len(text))
-        summary_stats.setdefault("estimated_tokens", estimate_tokens(text))
-        summary_stats["count"] = len(filtered_archive.posts)
-        return {
-            "label": "AI 分析版（缓存）",
-            "path": output_dir / f"{archive.profile.id}.md",
-            "options": ai_options,
-            "stats": summary_stats,
-            "variant_source": {
-                "archive": filtered_archive,
-                "filename_suffix": "AI分析版",
-                "selection_notice": None,
-                "visibility_scope": visibility_scope_text(visibility_states),
-                "unknown_visibility_excluded_count": vis_report.unknown_excluded_count,
-            },
-        }
-
-    def _open_bundle_export_dialog(
-        self,
-        parent,
-        archive: Archive,
-        *,
-        default_output_dir: Path | None = None,
-    ) -> None:
-        win = tk.Toplevel(parent)
-        win.withdraw()
-        win.title("导出 JSON / HTML 图文版")
-        win.transient(parent)
-        win.resizable(False, False)
-
-        body = ttk.Frame(win, padding=18)
-        body.pack(fill="both", expand=True)
-
-        ttk.Label(
-            body,
-            text=f"{archive.profile.screen_name} · UID {archive.profile.id} · {len(archive.posts):,} 条微博",
-            font=("Microsoft YaHei UI", 11, "bold"),
-        ).pack(anchor="w")
-
-        initial_out = (
-            default_output_dir
-            or Path(self.output_var.get().strip() or self.default_output_dir).expanduser()
-        )
-        json_var = tk.BooleanVar(value=True)
-        html_var = tk.BooleanVar(value=True)
-        out_dir_var = tk.StringVar(value=str(initial_out))
-        img_dir_var = tk.StringVar(value="")
-        img_status_var = tk.StringVar()
-        result_var = tk.StringVar(value="")
-        latest_files: list[Path] = []
-
-        ttk.Checkbutton(
-            body,
-            text="导出结构化 JSON 备份 (.json)",
-            variable=json_var,
-        ).pack(anchor="w", pady=(10, 0))
-        ttk.Checkbutton(
-            body,
-            text="导出离线 HTML 图文浏览版 (.html，支持本地搜索/过滤与大图预览)",
-            variable=html_var,
-        ).pack(anchor="w", pady=(4, 0))
-
-        ttk.Label(body, text="保存位置", style="Section.TLabel").pack(
-            anchor="w", pady=(12, 0)
-        )
-        out_row = ttk.Frame(body)
-        out_row.pack(fill="x", pady=(4, 0))
-        ttk.Entry(out_row, textvariable=out_dir_var, width=48).pack(
-            side="left", fill="x", expand=True
-        )
-
-        def browse_out():
-            chosen = filedialog.askdirectory(
-                parent=win,
-                initialdir=out_dir_var.get().strip() or str(initial_out),
-            )
-            if chosen:
-                out_dir_var.set(chosen)
-
-        ttk.Button(
-            out_row, text="浏览…", style="Quiet.TButton", command=browse_out
-        ).pack(side="left", padx=(8, 0))
-
-        ttk.Label(
-            body,
-            text="本地图片目录（留空则自动查找保存位置下的 WeiboImages_<UID>）",
-            style="Section.TLabel",
-        ).pack(anchor="w", pady=(12, 0))
-        img_row = ttk.Frame(body)
-        img_row.pack(fill="x", pady=(4, 0))
-        ttk.Entry(img_row, textvariable=img_dir_var, width=48).pack(
-            side="left", fill="x", expand=True
-        )
-
-        def browse_img():
-            chosen = filedialog.askdirectory(
-                parent=win,
-                initialdir=out_dir_var.get().strip() or str(initial_out),
-            )
-            if chosen:
-                img_dir_var.set(chosen)
-
-        ttk.Button(
-            img_row, text="浏览…", style="Quiet.TButton", command=browse_img
-        ).pack(side="left", padx=(8, 0))
-
-        ttk.Label(
-            body,
-            textvariable=img_status_var,
-            style="Muted.TLabel",
-            wraplength=480,
-            justify="left",
-        ).pack(anchor="w", pady=(4, 0))
-
-        def refresh_image_status(*_args):
-            custom_img = img_dir_var.get().strip()
-            base_out = Path(out_dir_var.get().strip() or initial_out).expanduser()
-            candidate = (
-                Path(custom_img).expanduser()
-                if custom_img
-                else base_out / f"WeiboImages_{archive.profile.id}"
-            )
-            if (candidate / "manifest.json").is_file():
-                img_status_var.set(f"● 已检测到本地图片清单：{candidate}")
-            else:
-                img_status_var.set(
-                    f"○ 未在 {candidate} 找到图片清单；HTML 仍可正常导出（仅显示文字与图片占位）。"
-                )
-
-        out_dir_var.trace_add("write", refresh_image_status)
-        img_dir_var.trace_add("write", refresh_image_status)
-        refresh_image_status()
-
-        ttk.Label(
-            body,
-            textvariable=result_var,
-            wraplength=480,
-            justify="left",
-        ).pack(anchor="w", pady=(10, 0))
-
-        actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(14, 0))
-
-        def open_first():
-            if latest_files:
-                ok, error = launch_with_system(latest_files[0])
-                if not ok:
-                    messagebox.showerror("无法打开", error, parent=win)
-
-        open_btn = ttk.Button(
-            actions,
-            text="打开文件",
-            style="Quiet.TButton",
-            state="disabled",
-            command=open_first,
-        )
-        open_btn.pack(side="left")
-
-        def run_bundle_export():
-            if not json_var.get() and not html_var.get():
-                messagebox.showwarning(
-                    "请选择格式", "请至少勾选 JSON 或 HTML 中的一种格式。", parent=win
-                )
-                return
-            requested_dir = Path(
-                out_dir_var.get().strip() or initial_out
-            ).expanduser()
-            try:
-                target_dir = prepare_output_dir(requested_dir)
-            except OSError as exc:
-                messagebox.showerror("保存位置不可用", str(exc), parent=win)
-                return
-
-            generated: list[Path] = []
-            notes: list[str] = []
-            try:
-                if html_var.get():
-                    custom_img = img_dir_var.get().strip()
-                    img_root = Path(custom_img).expanduser() if custom_img else None
-                    html_path, html_stats = export_offline_html(
-                        archive, target_dir, image_root=img_root
-                    )
-                    generated.append(html_path)
-                    notes.append(
-                        f"HTML 图文版：{html_path.name}（已关联本地图片 {html_stats['linked_images']} 张）"
-                    )
-                if json_var.get():
-                    json_path, _json_stats = export_portable_json(archive, target_dir)
-                    generated.append(json_path)
-                    notes.append(f"结构化 JSON：{json_path.name}")
-            except Exception as exc:
-                messagebox.showerror("导出失败", redact_text(exc), parent=win)
-                return
-
-            latest_files[:] = generated
-            open_btn.configure(state="normal")
-            result_var.set("已生成：\n" + "\n".join(notes))
-            self._center_child_window(win)
-
-        ttk.Button(
-            actions, text="开始导出", style="Primary.TButton", command=run_bundle_export
-        ).pack(side="right")
-        ttk.Button(
-            actions, text="关闭", style="Quiet.TButton", command=win.destroy
-        ).pack(side="right", padx=(0, 8))
-
-        win.bind("<Escape>", lambda _event: win.destroy(), add="+")
-        self._center_child_window(win)
-        win.grab_set()
-
-    def _open_offline_tools_dialog(self) -> None:
-        win = tk.Toplevel(self)
-        win.withdraw()
-        win.title("本地缓存管理与图文导出")
-        win.transient(self)
-        win.resizable(True, True)
-        win.minsize(self._px(680), self._px(440))
-
-        body = ttk.Frame(win, padding=18)
-        body.pack(fill="both", expand=True)
-
-        header = ttk.Frame(body)
-        header.pack(fill="x")
-        ttk.Label(
-            header,
-            text="本机已保存的 Schema-5 归档快照",
-            font=("Microsoft YaHei UI", 12, "bold"),
-        ).pack(side="left")
-
-        list_frame = ttk.Frame(body)
-        list_frame.pack(fill="both", expand=True, pady=(8, 0))
-        tree = ttk.Treeview(
-            list_frame,
-            columns=("uid", "name", "count", "time", "range"),
-            show="headings",
-            selectmode="browse",
-            height=6,
-        )
-        for col, title, width in (
-            ("uid", "UID", 110),
-            ("name", "昵称", 150),
-            ("count", "微博数", 70),
-            ("time", "快照时间", 145),
-            ("range", "抓取范围", 130),
-        ):
-            tree.heading(col, text=title)
-            tree.column(col, width=self._px(width), anchor="w")
-        vsb = ttk.Scrollbar(list_frame, orient="vertical", command=tree.yview)
-        tree.configure(yscrollcommand=vsb.set)
-        tree.pack(side="left", fill="both", expand=True)
-        vsb.pack(side="right", fill="y")
-
-        detail_var = tk.StringVar(value="请选择一条本地缓存记录，或浏览外部备份的 last_success.json 文件。")
-        ttk.Label(
-            body,
-            textvariable=detail_var,
-            style="Muted.TLabel",
-            wraplength=640,
-            justify="left",
-        ).pack(anchor="w", pady=(10, 0))
-
-        path_by_iid: dict[str, Path] = {}
-        loaded_by_path: dict[Path, Archive] = {}
-
-        def populate_rows(extra_paths: list[Path] | None = None):
-            tree.delete(*tree.get_children())
-            path_by_iid.clear()
-            rows = list_cached_archives()
-            seen = {item.path.resolve() for item in rows}
-            for item in rows:
-                iid = tree.insert(
-                    "",
-                    "end",
-                    values=(
-                        item.uid,
-                        item.screen_name,
-                        f"{item.post_count:,}",
-                        f"{item.fetched_at:%Y-%m-%d %H:%M}",
-                        item.fetch_range_label,
-                    ),
-                )
-                path_by_iid[iid] = item.path
-            for custom in extra_paths or []:
-                resolved = custom.resolve()
-                if resolved in seen:
-                    continue
-                arch = loaded_by_path.get(custom)
-                if arch is None:
-                    continue
-                seen.add(resolved)
-                iid = tree.insert(
-                    "",
-                    0,
-                    values=(
-                        arch.profile.id,
-                        arch.profile.screen_name,
-                        f"{len(arch.posts):,}",
-                        f"{arch.fetched_at:%Y-%m-%d %H:%M}",
-                        arch.fetch_range.label(),
-                    ),
-                )
-                path_by_iid[iid] = custom
-            children = tree.get_children()
-            if children:
-                tree.selection_set(children[0])
-                tree.focus(children[0])
-                on_select()
-
-        def current_selection() -> tuple[Path, Archive] | None:
-            selected = tree.selection()
-            if not selected:
-                return None
-            cache_path = path_by_iid.get(selected[0])
-            if cache_path is None:
-                return None
-            arch = loaded_by_path.get(cache_path)
-            if arch is None:
-                try:
-                    arch = load_normalized_archive_file(cache_path)
-                except OfflineArchiveError as exc:
-                    messagebox.showerror("缓存读取失败", str(exc), parent=win)
-                    return None
-                loaded_by_path[cache_path] = arch
-            return cache_path, arch
-
-        def on_select(_event=None):
-            pair = current_selection()
-            if pair is None:
-                return
-            cache_path, arch = pair
-            since_hint = incremental_since_date(arch)
-            integrity = arch.integrity
-            detail_var.set(
-                f"当前选中：{arch.profile.screen_name} (UID {arch.profile.id}) · "
-                f"共 {len(arch.posts):,} 条（完整 {integrity.complete_records:,}，"
-                f"不完整 {integrity.incomplete_records:,}）· "
-                f"建议增量起始日：{since_hint:%Y-%m-%d}\n"
-                f"缓存路径：{cache_path}"
-            )
-
-        tree.bind("<<TreeviewSelect>>", on_select, add="+")
-
-        extra_loaded_paths: list[Path] = []
-
-        def browse_external_json():
-            chosen = filedialog.askopenfilename(
-                parent=win,
-                title="选择缓存 JSON 文件",
-                filetypes=[("Schema-5 归档 JSON", "*.json"), ("所有文件", "*.*")],
-            )
-            if not chosen:
-                return
-            candidate = Path(chosen)
-            try:
-                arch = load_normalized_archive_file(candidate)
-            except OfflineArchiveError as exc:
-                messagebox.showerror("无法打开缓存", str(exc), parent=win)
-                return
-            loaded_by_path[candidate] = arch
-            extra_loaded_paths.append(candidate)
-            populate_rows(extra_loaded_paths)
-
-        ttk.Button(
-            header,
-            text="浏览本地缓存 JSON…",
-            style="Quiet.TButton",
-            command=browse_external_json,
-        ).pack(side="right")
-
-        def reexport_markdown():
-            pair = current_selection()
-            if pair is None:
-                messagebox.showinfo("未选择缓存", "请先选择一条缓存记录。", parent=win)
-                return
-            _path, arch = pair
-            try:
-                selections = self._selected_export_selections()
-            except ValueError as exc:
-                messagebox.showwarning("导出设置有误", str(exc), parent=win)
-                return
-            prepared = self._prepare_target_output_dir(parent=win)
-            if prepared is None:
-                return
-            out_dir, fallback_dir = prepared
-            try:
-                outputs, failures, final_dir = render_export_selections(
-                    arch,
-                    selections,
-                    out_dir,
-                    fallback_dir,
-                    log_fn=self._append_log,
-                )
-            except Exception as exc:
-                messagebox.showerror("重新导出失败", redact_text(exc), parent=win)
-                return
-            summary = {
-                "archive": arch,
-                "profile": arch.profile,
-                "report": arch.report,
-                "integrity": arch.integrity,
-                "count": len(arch.posts),
-                "outputs": outputs,
-                "failures": failures,
-                "output_dir": final_dir,
-            }
-            self._show_completion(summary)
-
-        def open_variant():
-            pair = current_selection()
-            if pair is None:
-                messagebox.showinfo("未选择缓存", "请先选择一条缓存记录。", parent=win)
-                return
-            _path, arch = pair
-            prepared = self._prepare_target_output_dir(parent=win)
-            if prepared is None:
-                return
-            out_dir, _ = prepared
-            variant_out = self._build_offline_variant_output(arch, out_dir)
-            self._open_ai_variant_dialog(win, variant_out)
-
-        def open_bundle():
-            pair = current_selection()
-            if pair is None:
-                messagebox.showinfo("未选择缓存", "请先选择一条缓存记录。", parent=win)
-                return
-            _path, arch = pair
-            prepared = self._prepare_target_output_dir(parent=win)
-            if prepared is None:
-                return
-            out_dir, _ = prepared
-            self._open_bundle_export_dialog(win, arch, default_output_dir=out_dir)
-
-        def launch_incremental():
-            pair = current_selection()
-            if pair is None:
-                messagebox.showinfo("未选择缓存", "请先选择一条缓存记录。", parent=win)
-                return
-            if image_task_active(self) or self.tasks.state not in (
-                TaskState.IDLE,
-                TaskState.READY,
-                TaskState.CANCELLED,
-            ):
-                messagebox.showinfo("任务正在运行", "当前有其他任务正在运行，请等待完成。", parent=win)
-                return
-            if not has_saved_login():
-                messagebox.showwarning("需要登录", "增量抓取需要微博登录凭据，请先扫码登录。", parent=win)
-                return
-            cache_path, arch = pair
-            since_date = incremental_since_date(arch)
-            if not messagebox.askyesno(
-                "确认增量更新",
-                f"将从 {since_date:%Y-%m-%d} 起抓取 {arch.profile.screen_name} (UID {arch.profile.id}) "
-                "的最新微博（含 1 天重叠窗口防漏抓），并与当前缓存合并去重。\n\n确定开始吗？",
-                parent=win,
-            ):
-                return
-            try:
-                selections = self._selected_export_selections()
-            except ValueError as exc:
-                messagebox.showwarning("导出设置有误", str(exc), parent=win)
-                return
-            prepared = self._prepare_target_output_dir(parent=win)
-            if prepared is None:
-                return
-            out_dir, fallback_dir = prepared
-            self._save_preferences()
-            request = ExportRequest(
-                uid=arch.profile.id,
-                fetch_range=FetchRange.since_date(since_date),
-                output_dir=out_dir,
-                export_selections=selections,
-                fallback_dir=fallback_dir,
-                incremental_cache_path=cache_path,
-            )
-            win.destroy()
-            self._launch_export_request(request)
-
-        actions = ttk.Frame(body)
-        actions.pack(fill="x", pady=(14, 0))
-        ttk.Button(
-            actions, text="重导 Markdown", style="Quiet.TButton", command=reexport_markdown
-        ).pack(side="left")
-        ttk.Button(
-            actions, text="AI 分卷 / 精简版…", style="Quiet.TButton", command=open_variant
-        ).pack(side="left", padx=(8, 0))
-        ttk.Button(
-            actions, text="JSON / HTML 图文版…", style="Quiet.TButton", command=open_bundle
-        ).pack(side="left", padx=(8, 0))
-        ttk.Button(
-            actions, text="增量更新 →", style="Primary.TButton", command=launch_incremental
-        ).pack(side="right")
-        ttk.Button(
-            actions, text="关闭", style="Quiet.TButton", command=win.destroy
-        ).pack(side="right", padx=(0, 8))
-
-        populate_rows()
-        win.bind("<Escape>", lambda _event: win.destroy(), add="+")
-        self._center_child_window(win)
-        win.grab_set()
 
     def _on_close(self):
         if image_task_active(self):
@@ -3840,7 +2516,7 @@ class App(tk.Tk):
                 self.after_cancel(update_after_id)
             except tk.TclError:
                 pass
-        self._app_icon_image = None
+        self._header_icon = self._app_icon_image = None
         super().destroy()
         for value in self.__dict__.values():
             if isinstance(value, tk.Variable):

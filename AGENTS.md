@@ -45,7 +45,7 @@ Applies to coding agents (Codex, Claude Code, etc.) working in this repository. 
 ## Project Context
 
 - Repository: `https://github.com/Berunkasuteru/weibo-text-archiver`.
-- Default branch is `main`, with the latest published release tag currently `v0.9.0` (legacy `post-0.6.0-fixes` was merged and retired). Verify current branch and tags before starting work.
+- Default branch is `main`, with the latest published release tag currently `v0.10.0` (legacy `post-0.6.0-fixes` was merged and retired). Verify current branch and tags before starting work.
 - Merging to `main`, pushing to remote, or publishing a new release requires authorization for the current task.
 - Test entry points: `python tests/run_tests.py`, `python tests/test_image_core.py`, `python tests/test_image_ui.py`.
 - UI checks require a working Tk desktop environment; troubleshoot initialization or sandbox issues instead of removing assertions or skipping checks.

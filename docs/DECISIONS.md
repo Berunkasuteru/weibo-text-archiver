@@ -1,6 +1,6 @@
 # DECISIONS
 
-Last updated: 2026-11-10
+Last updated: 2026-12-13
 
 This document records durable product and engineering decisions for Weibo Text Archiver.
 Do not reverse these decisions casually. If a decision changes, update this file with the reason.
@@ -55,7 +55,7 @@ Do not collapse the two meanings.
 
 Worker/UI coordination uses a small explicit state model.
 
-All worker events, including logs, carry a generation/task identifier.
+Online worker events, including logs, carry a generation identifier. Local dialogs use a private queue for each operation and stop polling when closed.
 
 Ignore stale events from older generations.
 
@@ -69,7 +69,7 @@ Cancellation must not be swallowed as a generic network failure.
 
 ## D007 — Natural pagination termination must be proven
 
-Do not treat HTTP errors, challenge pages, schema mismatches, or ambiguous empty responses as a natural end of the archive.
+Do not treat HTTP errors, challenge pages, schema mismatches, or ambiguous empty responses as a natural end of the archive. Check errors before empty-page signals. A repeated page supplies no new evidence for the two-page date boundary.
 
 Track useful completeness evidence such as:
 
@@ -233,30 +233,17 @@ Full archive favors preservation of useful metadata.
 
 AI compact output favors lower token cost and less repetitive metadata.
 
-Future UI may expose presets and a small set of custom fields, but should avoid overwhelming users with many low-level switches.
+The AI preset defaults to public posts. Custom export uses its own visibility filter even when the user selects AI formatting. The main window warns when an AI selection can include restricted posts.
 
 Date/time remains core archive information and should not casually disappear.
 
 ## D021 — UI direction
 
-Primary UI direction is a restrained Windows precision utility:
-
-- quiet layout
-- good spacing
-- limited Weibo-red accent
-- useful status/progress
-- logs collapsed by default
-- completion actions should make the result easy to open
-
-Avoid turning the application into a cyberpunk terminal or adding a large UI framework merely for appearance.
+Keep the Tk interface compact. Use the icon’s teal for primary actions and keep secondary controls quiet. Let long forms scroll while the action bar stays visible. Keep logs collapsed by default. Place file actions beside their results and show partial failures in the completion window.
 
 ## D022 — Open-source posture
 
-The project may eventually be published on GitHub, preferably after:
-
-- license choice
-- security/secret review
-- release packaging cleanup
+The public repository uses the MIT license. Review credentials, personal data, and release contents before publication.
 
 Do not copy substantial code from upstream projects without a compatible explicit license.
 
@@ -329,6 +316,7 @@ Use a separate verified-HTTPS CDN client with no Weibo Cookie or credentials, a 
 - Device, location and engagement of other accounts' reposted posts are not emitted. Source bodies are never shortened by default.
 - A smaller copy is an explicit user action after export, made from the same in-memory snapshot without another fetch. It may limit or omit non-SELF complete source bodies, marking each shortened body with `CUT=kept/original`. Top-level text, chains, UID-verified SELF bodies and unverified previews stay intact. Part planning measures actual rendered size, including deduplication and final headers; month boundaries are preferred, with record boundaries used for oversized months. An indivisible record/header may exceed the target and is explicitly marked. Parts have independent numbering, aggregates and `END` lines; body references never cross parts.
 - Smaller copies are generated off the Tk thread. Closing the window cancels future work/commits; already committed files remain. Worker errors are reported back through the UI queue.
+- Each part lists its number, total parts, record counts, and its own calendar period. Repeating a full directory in every file can exhaust the character budget. The planner caches candidate lengths and repacks adjacent pieces of the same month with room for the header.
 - Everything structural in the file is English: the title, export/option/integrity lines, profile keys, reading guide, labels, aggregates and markers. Only data stays in its original language: post text, names, bio, source and location values. Do not translate the structure without measuring the effect on a model. `WEIBO_AI_1` keeps its original mixed-language header.
 - Size figures shown to the user are character counts plus a tokenizer-independent rough estimate, labelled as such.
 
@@ -349,3 +337,14 @@ This is a known limitation, accepted deliberately: the file header marks V5 as a
 `WEIBO_AI_2` does not inherit the limitation — it normalizes Unicode line separators and escapes structural prefixes before emitting `W<n>`, `RT`, `CHAIN` and body lines (see D026). Readers who need machine-verifiable structure should use `WEIBO_AI_2`.
 
 Revisit only together with a decision to break V5 compatibility, and regenerate `tests/golden/` in the same change.
+
+## D029 — Offline cache loading and incremental merge stay separate from write-only storage
+
+`storage.py` writes one unfiltered snapshot per UID without reading prior content. A trial creates the first snapshot only. This prevents a 20-post access check from overwriting the basis for future incremental updates. Cache and portable JSON writers share the reader’s byte limit. A cancelled or oversized write leaves the previous file intact.
+
+`offline_archive.py` loads schema 5 snapshots up to 128 MiB on explicit request. Incremental fetches overlap by one day and merge by ID. Preserve complete text separately for each post and its matching reposted source. A fresh preview updates visibility and engagement. When the older text had a restricted or unknown audience and the audience changes, mark its visibility unknown to avoid exposing it in the public AI export. A platform tombstone cannot supply attribution for an earlier complete source.
+
+## D030 — UI preferences and offline HTML/JSON exports preserve credential and network isolation
+
+- `settings.py` stores UI defaults, including custom keywords, in `settings.json` (schema 1). It omits login credentials, the target account field, and archive payloads.
+- Portable JSON and offline HTML contain the full snapshot regardless of Markdown filters. The dialog explains this scope before export. Neither format includes login credentials, request headers, or image download URLs. The HTML viewer escapes embedded data and links local images through a read-only manifest lookup.

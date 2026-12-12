@@ -89,7 +89,13 @@ def clean() -> None:
 
 def _copy_release_docs() -> None:
     shutil.copy2(ROOT / "LICENSE", BUNDLE_DIR / "LICENSE")
-    shutil.copy2(ROOT / "README.md", BUNDLE_DIR / "README.md")
+    # The portable bundle ships its licenses locally. Other docs live with this release's source.
+    source = f"https://github.com/Berunkasuteru/weibo-text-archiver/blob/v{__version__}"
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    readme = readme.replace("](docs/", f"]({source}/docs/")
+    readme = readme.replace("](CHANGELOG.md)", f"]({source}/CHANGELOG.md)")
+    readme = readme.replace("](vendor/THIRD_PARTY_NOTICES.txt)", "](THIRD_PARTY_NOTICES.txt)")
+    (BUNDLE_DIR / "README.md").write_text(readme, encoding="utf-8", newline="\n")
     shutil.copy2(
         ROOT / "vendor" / "THIRD_PARTY_NOTICES.txt",
         BUNDLE_DIR / "THIRD_PARTY_NOTICES.txt",
